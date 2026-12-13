@@ -23,7 +23,7 @@ AWS infrastructure for `claude-for-you`. Provisions an EC2 instance (Amazon Linu
 | `aws_nat_gateway.egress` | Outbound for the private subnet · ≈ $43/mo + $0.059/GB |
 | `aws_vpc_endpoint.s3` | Free S3 gateway endpoint (archive traffic skips the NAT) |
 | `aws_lb.app` + `aws_eip.nlb` + `aws_security_group.nlb` | Public NLB, TCP 80/443 → Caddy; the only way in (`prevent_destroy` on the EIP) |
-| `aws_db_instance.app` | Postgres 16 · t4g.micro · 20 GB gp3 · single-AZ · encrypted · 1-day backup |
+| `aws_db_instance.app` | Postgres 16 · t4g.micro · 300 GB gp3 (autoscales to 500) · single-AZ · encrypted · 7-day backup |
 | `aws_db_subnet_group.app` + `aws_security_group.db` | Postgres reachable only from the app SG |
 | `random_password.db_master` | 32-char alphanumeric + `_-` (URL-safe) |
 | `aws_iam_role.app` + `aws_iam_instance_profile.app` | EC2 → SSM + Parameter Store read |

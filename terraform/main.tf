@@ -205,12 +205,12 @@ resource "aws_db_instance" "app" {
   # per-user-postgres.ts:snapshot() is the dashboard's only I/O. `messages_log`
   # stores full request/response bodies (#13) with no retention policy, so
   # growth is unbounded by design — a fixed ceiling was always going to be hit.
-  allocated_storage = 50
+  allocated_storage = 300
   # Storage autoscaling: RDS grows the volume on its own when free space drops
   # below ~10%, up to this ceiling. Without it a full volume is a hard outage
-  # (you can't even DELETE rows — that needs WAL write space). 200GB caps the
-  # blast radius on cost; gp3 bills per provisioned GB, not per max.
-  max_allocated_storage  = 200
+  # (you can't even DELETE rows — that needs WAL write space). gp3 bills per
+  # provisioned GB, not per max.
+  max_allocated_storage  = 500
   storage_type           = "gp3"
   storage_encrypted      = true
   db_name                = "claude_for_you"
