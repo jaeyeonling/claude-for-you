@@ -129,7 +129,9 @@ terraform 모듈이 프로비저닝하는 것: EC2 (t3.micro, AL2023, IMDSv2 강
 | `DATABASE_URL` | _(운영에서 필수)_ | `postgres://user:pass@host:port/db`. 미설정 시 인메모리 fallback (dev only). |
 | `DAILY_TOKEN_LIMIT_PER_KEY` | `0` (무제한) | 키별 일일 상한, UTC 리셋. |
 | `GLOBAL_SUBSCRIPTION_THRESHOLD_TOKENS` | `0` (off) | Anthropic의 잔여 토큰이 이 값 아래면 새 요청 거부. |
-| `MAX_CONCURRENT_REQUESTS` | `8` | 어플리케이션 레이어 동시성 캡. 초과 시 429. |
+| `MAX_CONCURRENT_REQUESTS` | `64` | 진행 중 요청 수의 전역 상한. 스트리밍 요청은 업스트림 스트림이 끝날 때까지 센다. 초과 시 429 + `Retry-After`. |
+| `MAX_CONCURRENT_REQUESTS_PER_KEY` | `32` | 같은 상한을 API 키별로. 한 키가 전체 슬롯을 차지하지 못하게 한다. `0` = 끔. |
+| `MAX_INFLIGHT_BODY_MB` / `MAX_INFLIGHT_BODY_MB_PER_KEY` | `0` (끔) | 진행 중인 `/v1/messages` 요청 본문 크기 합계의 상한(MiB), 전역 / 키별. 초과 시 429 + `Retry-After`. |
 | `PER_IP_RATE_LIMIT_PER_SECOND` | `0` (off) | `/v1/messages`의 per-IP 토큰 버킷. burst = 2배. Caddy의 `rate_limit` 모듈 없이도 방어. |
 | `TOKEN_STORE_PATH` | `./data/tokens.json` | OAuth 매니저가 refreshed token을 영속화하는 경로. 컨테이너에선 볼륨으로 마운트. |
 | `DISCORD_WEBHOOK_URL` | _(선택)_ | 주 알람 채널. |

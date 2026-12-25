@@ -709,6 +709,9 @@ export const honoLoopback =
             ? input
             : input.url;
       const req = new Request(url, init);
+      if (typeof init?.body === 'string' && !req.headers.has('content-length')) {
+        req.headers.set('content-length', String(Buffer.byteLength(init.body)));
+      }
       return await app.fetch(req);
     };
   };

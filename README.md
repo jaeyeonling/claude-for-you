@@ -129,7 +129,9 @@ The terraform module provisions: EC2 (t3.micro, AL2023, IMDSv2 required, SSM-onl
 | `DATABASE_URL` | _(required in production)_ | `postgres://user:pass@host:port/db`. Falls back to in-memory tracking when unset (dev only). |
 | `DAILY_TOKEN_LIMIT_PER_KEY` | `0` (unlimited) | Per-key cap, UTC reset. |
 | `GLOBAL_SUBSCRIPTION_THRESHOLD_TOKENS` | `0` (off) | Refuse new requests when Anthropic's reported headroom falls below this. |
-| `MAX_CONCURRENT_REQUESTS` | `8` | Application-layer concurrency cap. 429 once exceeded. |
+| `MAX_CONCURRENT_REQUESTS` | `64` | Global cap on in-flight requests. A streaming request counts until its upstream stream ends. 429 + `Retry-After` once exceeded. |
+| `MAX_CONCURRENT_REQUESTS_PER_KEY` | `32` | Same cap per API key, so one key cannot take every slot. `0` = off. |
+| `MAX_INFLIGHT_BODY_MB` / `MAX_INFLIGHT_BODY_MB_PER_KEY` | `0` (off) | Ceiling in MiB on the summed request-body size of in-flight `/v1/messages` requests, global / per key. 429 + `Retry-After` once exceeded. |
 | `PER_IP_RATE_LIMIT_PER_SECOND` | `0` (off) | Per-IP token bucket on `/v1/messages`. Burst = 2×. Defense-in-depth when behind Caddy without the `rate_limit` module. |
 | `TOKEN_STORE_PATH` | `./data/tokens.json` | Where the OAuth manager persists refreshed tokens. Mount as a volume in containers. |
 | `DISCORD_WEBHOOK_URL` | _(optional)_ | Primary alert channel. |

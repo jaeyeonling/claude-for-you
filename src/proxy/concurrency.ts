@@ -8,11 +8,81 @@ import { log } from '../lib/logger.js';
  * and clients with proper backoff will multiply this. */
 const PER_KEY_RETRY_AFTER_SECONDS = '1';
 
+const GLOBAL_RETRY_AFTER_SECONDS = '2';
+
+const BODY_BUDGET_RETRY_AFTER_SECONDS = '2';
+
 /** Sentinel bucket used when api-key middleware didn't populate `user`.
  * Production middleware order guarantees this never appears, but if it
  * does we want one shared bucket (so the cap still applies) AND a runtime
  * warning so the misconfiguration is visible. */
 const UNKNOWN_KEY = '__unknown__';
+
+declare module 'hono' {
+  interface ContextVariableMap {
+    slotHold?: Promise<unknown>;
+  }
+}
+
+/**
+ * Keeps every limiter slot and body-budget charge taken for this request held
+ * until `settled` settles. A handler that returns a streaming Response calls
+ * this with the promise for the end of that stream.
+ *
+ * - Not calling it releases at handler return, i.e. at response headers.
+ * - `settled` MUST settle eventually: a promise that never settles leaks the
+ *   slot until restart. Rejection releases the same as fulfilment.
+ * - Calling it again extends the hold until every registered promise settles.
+ * - A handler that throws after calling it keeps the hold: whatever the
+ *   promise tracks is still running.
+ */
+export const holdSlotUntil = (c: Context, settled: Promise<unknown>): void => {
+  const existing = c.get('slotHold');
+  c.set('slotHold', existing === undefined ? settled : Promise.allSettled([existing, settled]));
+};
+
+const runThenRelease = async (c: Context, next: Next, release: () => void): Promise<void> => {
+  try {
+    await next();
+  } finally {
+    const hold = c.get('slotHold');
+    if (hold === undefined) release();
+    else void hold.then(release, release);
+  }
+};
+
+const passthrough = async (_c: Context, next: Next): Promise<void> => {
+  await next();
+};
+
+interface KeyedCounter {
+  readonly get: (key: string) => number;
+  /** Adds `amount` under `key` and returns the function that takes it back. */
+  readonly add: (key: string, amount: number) => () => void;
+}
+
+/**
+ * The release function is built here, away from any middleware scope, so a
+ * pending hold keeps only the key and amount reachable and not the request
+ * Context (which caches the whole request body).
+ */
+const createKeyedCounter = (): KeyedCounter => {
+  const used = new Map<string, number>();
+  return {
+    get: (key) => used.get(key) ?? 0,
+    add: (key, amount) => {
+      used.set(key, (used.get(key) ?? 0) + amount);
+      return () => {
+        const remaining = (used.get(key) ?? amount) - amount;
+        if (remaining <= 0) used.delete(key);
+        else used.set(key, remaining);
+      };
+    },
+  };
+};
+
+const keyOf = (c: Context): string =>
+  (c.get('user') as AuthenticatedUser | undefined)?.name ?? UNKNOWN_KEY;
 
 /** Cooldown between log.warn lines for a noisy event (per-key cap hit,
  * unknown-user fallback). Burst traffic that all rejects under the same
@@ -47,27 +117,29 @@ const throttledWarn = (state: WarnThrottle, message: string): boolean => {
  * can't exhaust the proxy's resources or pile up against Anthropic's
  * subscription rate limit.
  *
- * Rejects with 429 once the cap is reached; clients see a deterministic
- * "try again later" rather than the request being silently queued.
+ * A request stays in flight until its response body ends when the handler
+ * registered one with `holdSlotUntil`. max <= 0 disables the cap.
+ *
+ * Rejects with 429 + Retry-After once the cap is reached; clients see a
+ * deterministic "try again later" rather than the request being silently
+ * queued.
  */
 export const createConcurrencyLimiter = (max: number) => {
-  if (max <= 0) {
-    // 0 = unlimited — preserve historical behavior.
-    return async (_c: Context, next: Next): Promise<void> => {
-      await next();
-    };
-  }
+  if (!(max > 0)) return passthrough;
   let inFlight = 0;
-  return async (_c: Context, next: Next): Promise<void> => {
+  const release = (): void => {
+    inFlight -= 1;
+  };
+  const capWarn: WarnThrottle = { lastEmittedAt: 0, suppressed: 0 };
+  return async (c: Context, next: Next): Promise<void> => {
     if (inFlight >= max) {
-      throw TooManyRequests(`max concurrent requests reached (${max})`);
+      throttledWarn(capWarn, `[concurrency] global cap reached (limit=${max})`);
+      throw TooManyRequests(`max concurrent requests reached (${max})`, {
+        'retry-after': GLOBAL_RETRY_AFTER_SECONDS,
+      });
     }
     inFlight += 1;
-    try {
-      await next();
-    } finally {
-      inFlight -= 1;
-    }
+    await runThenRelease(c, next, release);
   };
 };
 
@@ -87,14 +159,8 @@ export const createConcurrencyLimiter = (max: number) => {
  * busy-loop against a transient per-key burst.
  */
 export const createPerKeyConcurrencyLimiter = (max: number) => {
-  if (max <= 0) {
-    return async (_c: Context, next: Next): Promise<void> => {
-      await next();
-    };
-  }
-  const inFlightByKey = new Map<string, number>();
-  // Throttle state lives inside the closure so each limiter instance has
-  // its own cooldown clock — improves test isolation vs. module-level state.
+  if (!(max > 0)) return passthrough;
+  const inFlightByKey = createKeyedCounter();
   const capWarn: WarnThrottle = { lastEmittedAt: 0, suppressed: 0 };
   const unknownWarn: WarnThrottle = { lastEmittedAt: 0, suppressed: 0 };
   return async (c: Context, next: Next): Promise<void> => {
@@ -107,24 +173,88 @@ export const createPerKeyConcurrencyLimiter = (max: number) => {
           'Requests are sharing the UNKNOWN_KEY bucket until fixed.',
       );
     }
-    const key = user?.name ?? UNKNOWN_KEY;
-    const current = inFlightByKey.get(key) ?? 0;
-    if (current >= max) {
-      // Generic message: do not echo the key name (avoids identity leak in
-      // error responses). Server-side warn is rate-limited so a burst of
-      // rejects can't flood the log sink.
+    const key = keyOf(c);
+    if (inFlightByKey.get(key) >= max) {
       throttledWarn(capWarn, `[concurrency] per-key cap reached (limit=${max})`);
       throw TooManyRequests(`per-key concurrency cap reached (limit=${max})`, {
         'retry-after': PER_KEY_RETRY_AFTER_SECONDS,
       });
     }
-    inFlightByKey.set(key, current + 1);
-    try {
+    await runThenRelease(c, next, inFlightByKey.add(key, 1));
+  };
+};
+
+export interface BodyBudgetOptions {
+  /** Ceiling on the summed request-body bytes of in-flight requests. <= 0 disables. */
+  readonly maxBytes: number;
+  /** Same ceiling per API key, so one key cannot take the whole budget. <= 0 disables. */
+  readonly maxBytesPerKey: number;
+  /** Largest body one request may carry. Charged in full when the length is
+   * unknown (no usable Content-Length, or Transfer-Encoding present). */
+  readonly maxRequestBytes: number;
+}
+
+/** null = the declared length is over the per-request maximum. */
+const requestBodyBytes = (c: Context, maxRequestBytes: number): number | null => {
+  if (c.req.header('transfer-encoding') !== undefined) return maxRequestBytes;
+  const raw = c.req.header('content-length');
+  if (raw === undefined || !/^\d+$/.test(raw)) return maxRequestBytes;
+  const declared = Number(raw);
+  return declared > maxRequestBytes ? null : declared;
+};
+
+/**
+ * Admission control by request-body size. A request is charged its
+ * Content-Length for as long as it is in flight (same lifetime as the
+ * concurrency slots). A request that would push the global or per-key sum
+ * over its ceiling gets a 429 with Retry-After before its body is buffered.
+ *
+ * - A request is always admitted when nothing else is charged to the scope it
+ *   would exceed, so a single body larger than the ceiling cannot be locked
+ *   out. The effective floor is therefore one maxRequestBytes request per key.
+ * - A declared length over maxRequestBytes is passed through uncharged: the
+ *   body-size limit behind this middleware answers it with a terminal 413.
+ * - It bounds admission, not retained memory: the process holds several
+ *   copies of an admitted body, and the log write outlives the charge.
+ */
+export const createBodyBudgetLimiter = (opts: BodyBudgetOptions) => {
+  const { maxBytes, maxBytesPerKey, maxRequestBytes } = opts;
+  const globalOn = maxBytes > 0;
+  const perKeyOn = maxBytesPerKey > 0;
+  if (!globalOn && !perKeyOn) return passthrough;
+  let total = 0;
+  const byKey = createKeyedCounter();
+  const charge = (key: string, cost: number): (() => void) => {
+    total += cost;
+    const releaseKey = byKey.add(key, cost);
+    return () => {
+      total -= cost;
+      releaseKey();
+    };
+  };
+  const capWarn: WarnThrottle = { lastEmittedAt: 0, suppressed: 0 };
+  return async (c: Context, next: Next): Promise<void> => {
+    const cost = requestBodyBytes(c, maxRequestBytes);
+    if (cost === null) {
       await next();
-    } finally {
-      const remaining = (inFlightByKey.get(key) ?? 1) - 1;
-      if (remaining <= 0) inFlightByKey.delete(key);
-      else inFlightByKey.set(key, remaining);
+      return;
     }
+    const key = keyOf(c);
+    const keyUsed = byKey.get(key);
+    const overKey = perKeyOn && keyUsed > 0 && keyUsed + cost > maxBytesPerKey;
+    const overGlobal = globalOn && total > 0 && total + cost > maxBytes;
+    if (overKey || overGlobal) {
+      const [scope, used, ceiling] = overKey
+        ? ['per-key', keyUsed, maxBytesPerKey]
+        : ['global', total, maxBytes];
+      throttledWarn(
+        capWarn,
+        `[concurrency] in-flight body budget reached (${scope}, in-flight=${used} bytes, ceiling=${ceiling} bytes, request=${cost} bytes)`,
+      );
+      throw TooManyRequests(`in-flight request body budget reached (${scope})`, {
+        'retry-after': BODY_BUDGET_RETRY_AFTER_SECONDS,
+      });
+    }
+    await runThenRelease(c, next, charge(key, cost));
   };
 };

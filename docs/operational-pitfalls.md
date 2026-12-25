@@ -756,6 +756,16 @@ docker logs --since 1h claude-for-you-caddy 2>&1 | grep -E '"status":50[24]' | t
 - `[restart]` + `dmesg`에 bun kill → 그 시각 직전 `messages_log`에서 큰 요청을 찾는다. 반복되면 `mem_limit` 상향은 시간 벌기일 뿐 — 버퍼링 경로(`src/proxy/messages.ts`)를 본다.
 - `[restart]` + `dmesg`에 kill 없음 → `docker logs --since 1h claude-for-you`에서 크래시 스택, 호스트 `uptime`으로 재부팅 여부.
 
+**유입 제한** (#190, `src/proxy/concurrency.ts`): 누수(#187)와는 별개로, 과부하가 왔을 때 프로세스 전체가 죽는 대신 초과 요청만 429를 받게 하는 장치다.
+
+- 동시성 슬롯은 이제 **업스트림 스트림이 끝날 때까지** 잡힌다. 그 전에는 업스트림 헤더가 오는 순간 풀려서 스트리밍 요청은 상한에 사실상 안 잡혔다. **클라이언트가 중간에 끊어도 풀리지 않는다** — 프록시는 로그를 위해 업스트림을 끝까지 읽고, 그동안(최대 20분, `STREAMING_HARD_CAP_MS`) 슬롯과 본문 예산이 잡혀 있다. 긴 응답을 중단하고 바로 다시 보내면 슬롯 두 개를 쓴다.
+- 그래서 기본값이 바뀌었다: `MAX_CONCURRENT_REQUESTS` 8 → 64, `MAX_CONCURRENT_REQUESTS_PER_KEY` 0 → 32. Claude Code 세션 하나가 메인 턴·백그라운드 호출·병렬 서브에이전트로 슬롯 여러 개를 동시에 잡는다. 대략 "동시 사용자 수 × 8"로 잡는다. 키별 상한을 0으로 두면 한 키가 전역 슬롯을 전부 차지해 다른 키와 `/v1/models`까지 429로 막을 수 있다.
+- `MAX_INFLIGHT_BODY_MB` / `MAX_INFLIGHT_BODY_MB_PER_KEY`(기본 0 = 꺼짐): 진행 중인 `/v1/messages` 요청 본문 크기 합계(Content-Length 기준)의 상한. 합계를 상한 위로 밀어 올리는 요청은 본문을 버퍼링하기 전에 429 + `Retry-After: 2`. 그 상한에 잡힌 것이 아무것도 없으면 상한보다 큰 요청도 한 건은 받는다. Content-Length가 없거나 `Transfer-Encoding`이 붙은 요청은 32MiB로 계산한다. 선언한 길이가 32MiB를 넘는 요청은 예산을 매기지 않고 뒤의 `bodyLimit`이 413으로 끝낸다. 전역만 켜고 키별을 끄면 한 키가 chunked 요청 두 건으로 64MiB를 차지할 수 있으니 둘을 같이 건다. **입장만 제한하지 보유 메모리를 제한하지는 않는다** — 프로세스는 받은 본문을 여러 벌 들고 있고, 로그 기록은 예산 해제 뒤에도 본문을 잡는다.
+- 값이 숫자가 아니거나 음수면 부팅이 `ConfigError`로 실패한다(예전에는 조용히 무제한이 됐다).
+- 걸렸는지는 앱 로그로 본다: `[concurrency] global cap reached`, `[concurrency] per-key cap reached`, `[concurrency] in-flight body budget reached (global|per-key, ...)`. `messages_log`에서는 `status = 429`이면서 `error_message`가 `max concurrent requests reached` / `per-key concurrency cap reached` / `in-flight request body budget reached`로 시작하는 행이다(업스트림 429와 구분. `MESSAGES_LOG_ENABLED=false`면 행이 없다). 부팅 배너의 `concurrency: ... in-flight body budget: ...` 줄에 적용된 값이 찍힌다.
+- `MAX_CONCURRENT_REQUESTS_PER_KEY`는 #188 전까지 `docker-compose.yml`이 컨테이너로 넘기지 않았다 — `.env`에 적어도 적용되지 않았다.
+- **스트리밍 응답 경로를 새로 만들면 `holdSlotUntil(c, <스트림 종료 promise>)`를 호출할 것.** 안 부르면 그 경로만 조용히 "헤더 시점 해제"로 돌아간다. 넘기는 promise는 반드시 끝나야 한다 — 지금은 `tap.done`이 항상 끝나고 20분 하드캡이 뒤를 받친다.
+
 **주의 — 조사하다 앱을 죽이지 말 것**: `docker exec claude-for-you bun ...`으로 DB를 조회하면 그 스크립트가 **앱과 같은 메모리 cgroup**을 쓴다. `request_body::text` 같은 전체 스캔은 금지 — `statement_timeout`을 걸고 ts 범위를 좁힌다. `docker cp`로 넣은 파일은 root 소유라 `docker exec -u 0 ... rm`으로 지운다.
 
 **모니터링 공백**: 부팅 도중 바로 죽는 크래시 루프(설정 오류 등)는 마커 쓰기·알림 전송 전에 프로세스가 사라져 `[restart]`가 안 나간다(R2 확인). 원인 판별도 앱 안에선 불가능. 호스트 쪽 CloudWatch 알람은 #170.

@@ -261,6 +261,8 @@ describe('GET /v1/models — e2e via composeApp', () => {
       globalSubscriptionThresholdTokens: 0,
       maxConcurrentRequests: 8,
       maxConcurrentRequestsPerKey: 0,
+      maxInflightBodyMb: 0,
+      maxInflightBodyMbPerKey: 0,
       perIpRateLimitPerSecond: 0,
       pacingMinGapMs: 0,
       accountUuidOverride: 'test-uuid',
