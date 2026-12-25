@@ -44,13 +44,11 @@ export const holdSlotUntil = (c: Context, settled: Promise<unknown>): void => {
 const runThenRelease = async (c: Context, next: Next, release: () => void): Promise<void> => {
   try {
     await next();
-  } catch (err) {
-    release();
-    throw err;
+  } finally {
+    const hold = c.get('slotHold');
+    if (hold === undefined) release();
+    else void hold.then(release, release);
   }
-  const hold = c.get('slotHold');
-  if (hold === undefined) release();
-  else void hold.then(release, release);
 };
 
 const passthrough = async (_c: Context, next: Next): Promise<void> => {

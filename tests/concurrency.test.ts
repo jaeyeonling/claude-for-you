@@ -303,23 +303,54 @@ describe('holdSlotUntil — composition', () => {
     expect((await app.request('/')).status).toBe(200);
   });
 
-  test('one hold releases the per-key slot, the global slot and the body charge together', async () => {
+  const tightLimiters = [
+    { name: 'per-key slot', perKey: 1, global: 100, maxBytes: 1000, message: 'per-key' },
+    { name: 'global slot', perKey: 100, global: 1, maxBytes: 1000, message: 'max concurrent requests reached' },
+    { name: 'body charge', perKey: 100, global: 100, maxBytes: 10, message: 'body budget' },
+  ];
+  for (const tight of tightLimiters) {
+    test(`composed limiters: the ${tight.name} stays taken until the hold settles`, async () => {
+      const end = defer();
+      const app = withUser(new Hono());
+      app.use('*', createPerKeyConcurrencyLimiter(tight.perKey));
+      app.use('*', createConcurrencyLimiter(tight.global));
+      app.use(
+        '*',
+        createBodyBudgetLimiter({ maxBytes: tight.maxBytes, maxBytesPerKey: 0, maxRequestBytes: 100 }),
+      );
+      app.post('/', (c) => {
+        holdSlotUntil(c, end.promise);
+        return c.text('ok');
+      });
+      withDomainErrors(app);
+      const send = () => app.request('/', { method: 'POST', headers: { 'content-length': '10' } });
+      expect((await send()).status).toBe(200);
+      const rejected = await send();
+      expect(rejected.status).toBe(429);
+      expect(await rejected.text()).toContain(tight.message);
+      end.resolve();
+      await tick();
+      expect((await send()).status).toBe(200);
+    });
+  }
+
+  test('a handler that throws after registering a hold keeps the slot until the hold settles', async () => {
     const end = defer();
+    let calls = 0;
     const app = withUser(new Hono());
-    app.use('*', createPerKeyConcurrencyLimiter(1));
     app.use('*', createConcurrencyLimiter(1));
-    app.use('*', createBodyBudgetLimiter({ maxBytes: 10, maxBytesPerKey: 0, maxRequestBytes: 100 }));
-    app.post('/', (c) => {
+    app.get('/', (c) => {
+      calls += 1;
+      if (calls > 1) return c.text('ok');
       holdSlotUntil(c, end.promise);
-      return c.text('ok');
+      throw 'not an Error, so Hono rethrows it through the middleware';
     });
     withDomainErrors(app);
-    const send = () => app.request('/', { method: 'POST', headers: { 'content-length': '10' } });
-    expect((await send()).status).toBe(200);
-    expect((await send()).status).toBe(429);
+    await Promise.resolve(app.request('/')).catch(() => undefined);
+    expect((await app.request('/')).status).toBe(429);
     end.resolve();
     await tick();
-    expect((await send()).status).toBe(200);
+    expect((await app.request('/')).status).toBe(200);
   });
 
   test('a pending hold does not keep the request Context reachable', async () => {
