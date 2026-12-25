@@ -121,3 +121,105 @@ describe('composeApp', () => {
     ).rejects.toThrow(/api-key store is empty/);
   });
 });
+
+describe('composeApp — /v1/messages releases the streaming hard-cap timer (#187)', () => {
+  const HARD_CAP_MS = 20 * 60 * 1000;
+  let originalFetch: typeof globalThis.fetch;
+  let originalSetTimeout: typeof globalThis.setTimeout;
+  let originalClearTimeout: typeof globalThis.clearTimeout;
+  let pendingHardCaps: Set<unknown>;
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    originalSetTimeout = globalThis.setTimeout;
+    originalClearTimeout = globalThis.clearTimeout;
+    pendingHardCaps = new Set();
+    globalThis.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+      const timer = originalSetTimeout(fn, ms, ...rest);
+      if (ms === HARD_CAP_MS) pendingHardCaps.add(timer);
+      return timer;
+    }) as typeof globalThis.setTimeout;
+    globalThis.clearTimeout = ((timer?: Parameters<typeof clearTimeout>[0]) => {
+      pendingHardCaps.delete(timer);
+      originalClearTimeout(timer);
+    }) as typeof globalThis.clearTimeout;
+  });
+  afterEach(() => {
+    for (const timer of pendingHardCaps) originalClearTimeout(timer as Parameters<typeof clearTimeout>[0]);
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  });
+
+  const mockUpstream = (messagesResponse: () => Response): void => {
+    globalThis.fetch = (async (url: string): Promise<Response> => {
+      const u = String(url);
+      if (u.includes('/v1/oauth/token')) {
+        return Response.json({
+          access_token: 'at-live-1',
+          refresh_token: `sk-ant-ort01-${'c'.repeat(80)}`,
+          expires_in: 3600,
+        });
+      }
+      if (u.includes('/v1/messages')) return messagesResponse();
+      throw new Error(`unexpected fetch: ${u}`);
+    }) as typeof globalThis.fetch;
+  };
+
+  const postMessage = async (
+    app: Awaited<ReturnType<typeof composeApp>>['app'],
+    stream: boolean,
+  ): Promise<Response> =>
+    app.request('/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': VALID_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        max_tokens: 16,
+        stream,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+
+  test('streaming: the timer is pending while the stream is open and cleared once it ends', async () => {
+    let upstreamStream!: ReadableStreamDefaultController<Uint8Array>;
+    mockUpstream(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              upstreamStream = controller;
+              controller.enqueue(new TextEncoder().encode('event: x\ndata: {"type":"message_start"}\n\n'));
+            },
+          }),
+          { headers: { 'content-type': 'text/event-stream' } },
+        ),
+    );
+    const { app, dispose } = await composeApp(baseConfig());
+    try {
+      const res = await postMessage(app, true);
+      expect(res.status).toBe(200);
+      expect(pendingHardCaps.size).toBe(1);
+
+      upstreamStream.close();
+      await res.text();
+      await new Promise((r) => originalSetTimeout(r, 20));
+      expect(pendingHardCaps.size).toBe(0);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test('non-streaming: the timer is cleared once the body has been read', async () => {
+    mockUpstream(() => Response.json({ type: 'message', content: [] }));
+    const { app, dispose } = await composeApp(baseConfig());
+    try {
+      const res = await postMessage(app, false);
+      expect(res.status).toBe(200);
+      await res.text();
+      expect(pendingHardCaps.size).toBe(0);
+    } finally {
+      await dispose();
+    }
+  });
+});

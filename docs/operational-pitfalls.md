@@ -729,6 +729,8 @@ docker compose --profile dev exec -T postgres psql -U claude -d claude_for_you -
 
 **원인**: 앱 컨테이너가 `docker-compose.yml`의 `mem_limit`에 닿아 커널이 bun을 memcg OOM kill → `restart: unless-stopped`가 몇 초 만에 되살린다. 죽은 프로세스는 처리 중이던 요청을 `messages_log`에 못 쓰고, `/healthz`는 재시작 후 바로 정상이라 어떤 synthetic check에도 안 걸린다. 2026-07-29 ~ 11-01 사이 60회. 10/4 이미지(#166 body limit 4MB→32MB 포함) 이후 급증 — 수 MB 요청 본문이 여러 벌 버퍼링되는 것으로 추정(미검증). #168에서 1g → 2g.
 
+**근본 원인 (#187)**: 본문 크기 자체가 아니라 누수였다. `src/proxy/upstream.ts`가 요청마다 거는 20분짜리 스트리밍 하드캡 타이머(`STREAMING_HARD_CAP_MS`)를 스트림이 정상 종료된 뒤에도 지우지 않았고, 대기 중인 타이머가 그 요청의 본문(원문·파싱 결과·업스트림으로 보낸 문자열)을 20분 동안 붙잡았다. 프로세스가 쥔 메모리는 대략 "최근 20분 유입량 × 4"였다 — 시간당 본문 1.8GB에서는 2g 안에서 버텼고 4GB를 넘자 7~18분마다 죽었다. 로컬 재현(가짜 업스트림, 초당 1.5건, 2.5분): 수정 전에는 5초마다 강제 GC를 돌려도 힙이 89MB → 734MB로 늘고 부하가 끝나도 그대로였고, 수정 후에는 부하가 끝나면 4MB로 돌아왔다(RSS 최고 1214MB → 500MB). 지금은 `callUpstream`이 돌려주는 `clearStreamingCap()`을 스트림 종료·본문 읽기 완료 시점에 호출한다. **업스트림 응답을 소비하는 경로를 새로 만들면 반드시 이 함수를 호출할 것.**
+
 **알림** (#169, `src/memory-alerts.ts`, `src/run-marker.ts`):
 
 | 태그 | 언제 | 의미 |
