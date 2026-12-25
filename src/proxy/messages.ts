@@ -745,6 +745,7 @@ export const createMessagesHandler =
       }
       // Stream end → write the log. Detached: failures land in the sink.
       void tap.done.then(() => {
+        upstream.clearStreamingCap();
         writeLog({ kind: 'sse', raw: tap.getRaw() }, null);
       });
       // The handler now owns this row (writeLog wired via tap.done) — claim it
@@ -775,6 +776,7 @@ export const createMessagesHandler =
       );
       return '';
     });
+    upstream.clearStreamingCap();
     if (upstream.response.status >= 400 && bodyText.length === 0) {
       log.warn(
         `[proxy] empty body on ${upstream.response.status} — ` +

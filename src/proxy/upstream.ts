@@ -51,6 +51,11 @@ export interface UpstreamResult {
    * bypass-metadata capture — operators need to see the wire-shape the proxy
    * actually emitted, not just what the client supplied. */
   readonly outboundHeaders: Readonly<Record<string, string>>;
+  /** Clears the streaming hard-cap timer. The caller MUST call this once the
+   * response body has been fully read or the stream has ended. Until then the
+   * pending timer keeps the whole request (body included) reachable for
+   * STREAMING_HARD_CAP_MS (#187). Idempotent. */
+  readonly clearStreamingCap: () => void;
 }
 
 /**
@@ -221,6 +226,7 @@ export const callUpstream = async (
       response: firstAttempt.response,
       servedBy: first.name,
       outboundHeaders: firstAttempt.outboundHeaders,
+      clearStreamingCap: () => clearTimeout(firstAttempt.streamingTimer),
     };
   }
 
@@ -242,5 +248,6 @@ export const callUpstream = async (
     response: retryAttempt.response,
     servedBy: first.name,
     outboundHeaders: retryAttempt.outboundHeaders,
+    clearStreamingCap: () => clearTimeout(retryAttempt.streamingTimer),
   };
 };
