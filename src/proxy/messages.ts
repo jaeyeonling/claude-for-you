@@ -25,6 +25,7 @@ import { Forbidden, InvalidRequest } from '../lib/errors.js';
 import { extractUsage, safeParseJson, sniffUsage } from '../usage/sniff.js';
 import { log } from '../lib/logger.js';
 import { callUpstream } from './upstream.js';
+import { holdSlotUntil } from './concurrency.js';
 import { tapResponseBody } from './response-tap.js';
 
 declare module 'hono' {
@@ -748,6 +749,7 @@ export const createMessagesHandler =
         upstream.clearStreamingCap();
         writeLog({ kind: 'sse', raw: tap.getRaw() }, null);
       });
+      holdSlotUntil(c, tap.done);
       // The handler now owns this row (writeLog wired via tap.done) — claim it
       // so the observer does not double-record. Streaming responses are 2xx
       // (errors are JSON, not SSE), so the observer's status<400 guard would

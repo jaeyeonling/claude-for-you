@@ -223,3 +223,150 @@ describe('composeApp — /v1/messages releases the streaming hard-cap timer (#18
     }
   });
 });
+
+describe('composeApp — /v1/messages streaming holds its concurrency slot (#190)', () => {
+  let originalFetch: typeof globalThis.fetch;
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const sse = (events: readonly string[]): Uint8Array =>
+    new TextEncoder().encode(events.map((e) => `event: x\ndata: ${e}\n\n`).join(''));
+
+  const mockStreamingUpstream = (): { endStream: (i: number) => void } => {
+    const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+    globalThis.fetch = (async (url: string): Promise<Response> => {
+      const u = String(url);
+      if (u.includes('/v1/oauth/token')) {
+        return Response.json({
+          access_token: 'at-live-1',
+          refresh_token: `sk-ant-ort01-${'c'.repeat(80)}`,
+          expires_in: 3600,
+        });
+      }
+      if (u.includes('/v1/messages')) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controllers.push(controller);
+            controller.enqueue(sse(['{"type":"message_start"}']));
+          },
+        });
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    }) as typeof globalThis.fetch;
+    return {
+      endStream: (i) => {
+        controllers[i]?.enqueue(sse(['{"type":"message_stop"}']));
+        controllers[i]?.close();
+      },
+    };
+  };
+
+  const postMessage = (app: Awaited<ReturnType<typeof composeApp>>['app']): Promise<Response> =>
+    Promise.resolve(
+      app.request('/v1/messages', {
+        method: 'POST',
+        headers: { 'x-api-key': VALID_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-6',
+          max_tokens: 16,
+          stream: true,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      }),
+    );
+
+  const untilAdmitted = async (send: () => Promise<Response>): Promise<Response> => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const res = await send();
+      if (res.status !== 429) return res;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error('slot was never released');
+  };
+
+  test('with cap=1 a second request is 429 while the first stream is open, and admitted once it ends', async () => {
+    const upstream = mockStreamingUpstream();
+    const { app, dispose } = await composeApp(baseConfig({ maxConcurrentRequests: 1 }));
+    try {
+      const first = await postMessage(app);
+      expect(first.status).toBe(200);
+
+      const second = await postMessage(app);
+      expect(second.status).toBe(429);
+
+      upstream.endStream(0);
+      await first.text();
+
+      const third = await untilAdmitted(() => postMessage(app));
+      expect(third.status).toBe(200);
+      upstream.endStream(1);
+      await third.text();
+    } finally {
+      await dispose();
+    }
+  });
+
+  test('with a 1MiB body budget a second request is 429 while the first stream is open', async () => {
+    const upstream = mockStreamingUpstream();
+    const { app, dispose } = await composeApp(baseConfig({ maxInflightBodyMb: 1 }));
+    try {
+      const big = JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        max_tokens: 16,
+        stream: true,
+        messages: [{ role: 'user', content: 'x'.repeat(900 * 1024) }],
+      });
+      const send = (): Promise<Response> =>
+        Promise.resolve(
+          app.request('/v1/messages', {
+            method: 'POST',
+            headers: {
+              'x-api-key': VALID_KEY,
+              'content-type': 'application/json',
+              'content-length': String(Buffer.byteLength(big)),
+            },
+            body: big,
+          }),
+        );
+      const first = await send();
+      expect(first.status).toBe(200);
+      const second = await send();
+      expect(second.status).toBe(429);
+      expect(second.headers.get('retry-after')).toBe('2');
+
+      let chunkedBodyRead = false;
+      const chunked = await app.request('/v1/messages', {
+        method: 'POST',
+        headers: { 'x-api-key': VALID_KEY, 'content-type': 'application/json' },
+        body: new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              chunkedBodyRead = true;
+              controller.enqueue(new TextEncoder().encode('{}'));
+              controller.close();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        duplex: 'half',
+      } as RequestInit);
+      expect(chunked.status).toBe(429);
+      expect(chunkedBodyRead).toBe(false);
+
+      upstream.endStream(0);
+      await first.text();
+
+      const third = await untilAdmitted(send);
+      expect(third.status).toBe(200);
+      upstream.endStream(1);
+      await third.text();
+    } finally {
+      await dispose();
+    }
+  });
+});

@@ -33,6 +33,10 @@ export type AppConfig = Readonly<{
   /** Per-key concurrent in-flight cap. 0 = disabled. Layered below the
    * global cap to prevent one (buggy or compromised) key from starving others. */
   maxConcurrentRequestsPerKey: number;
+  /** Ceiling (MiB) on summed request-body bytes of in-flight /v1/messages requests. 0 = disabled. */
+  maxInflightBodyMb: number;
+  /** Same ceiling per API key. 0 = disabled. */
+  maxInflightBodyMbPerKey: number;
   /** Per-IP rate limit (requests/sec). 0 = disabled. */
   perIpRateLimitPerSecond: number;
   pacingMinGapMs: number;
@@ -60,6 +64,15 @@ export type AppConfig = Readonly<{
 const required = (name: string, value: string | undefined): string => {
   if (!value || value.length === 0) {
     throw ConfigError(`Missing required env var: ${name}`);
+  }
+  return value;
+};
+
+const nonNegativeNumber = (name: string, raw: string | undefined, fallback: number): number => {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw ConfigError(`${name} must be a non-negative number (got "${raw}")`);
   }
   return value;
 };
@@ -113,8 +126,18 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): AppConfig => {
     dailyTokenLimitPerKey: Number(env.DAILY_TOKEN_LIMIT_PER_KEY ?? 0),
     databaseUrl: env.DATABASE_URL && env.DATABASE_URL.length > 0 ? env.DATABASE_URL : null,
     globalSubscriptionThresholdTokens: Number(env.GLOBAL_SUBSCRIPTION_THRESHOLD_TOKENS ?? 0),
-    maxConcurrentRequests: Number(env.MAX_CONCURRENT_REQUESTS ?? 8),
-    maxConcurrentRequestsPerKey: Number(env.MAX_CONCURRENT_REQUESTS_PER_KEY ?? 0),
+    maxConcurrentRequests: nonNegativeNumber('MAX_CONCURRENT_REQUESTS', env.MAX_CONCURRENT_REQUESTS, 64),
+    maxConcurrentRequestsPerKey: nonNegativeNumber(
+      'MAX_CONCURRENT_REQUESTS_PER_KEY',
+      env.MAX_CONCURRENT_REQUESTS_PER_KEY,
+      32,
+    ),
+    maxInflightBodyMb: nonNegativeNumber('MAX_INFLIGHT_BODY_MB', env.MAX_INFLIGHT_BODY_MB, 0),
+    maxInflightBodyMbPerKey: nonNegativeNumber(
+      'MAX_INFLIGHT_BODY_MB_PER_KEY',
+      env.MAX_INFLIGHT_BODY_MB_PER_KEY,
+      0,
+    ),
     perIpRateLimitPerSecond: Number(env.PER_IP_RATE_LIMIT_PER_SECOND ?? 0),
     pacingMinGapMs: Number(env.PACING_MIN_GAP_MS ?? 0),
     accountUuidOverride:

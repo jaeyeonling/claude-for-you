@@ -41,7 +41,11 @@ import { log } from './lib/logger.js';
 import { redact } from './lib/redact.js';
 import { createMemoryWatch, readCgroupMemoryLimit } from './memory-alerts.js';
 import { createPacingEnforcer } from './pacing.js';
-import { createConcurrencyLimiter, createPerKeyConcurrencyLimiter } from './proxy/concurrency.js';
+import {
+  createBodyBudgetLimiter,
+  createConcurrencyLimiter,
+  createPerKeyConcurrencyLimiter,
+} from './proxy/concurrency.js';
 import { createIpRateLimiter } from './proxy/rate-limit.js';
 import { createMessagesHandler } from './proxy/messages.js';
 import { createModelsHandler } from './proxy/models.js';
@@ -81,6 +85,9 @@ export interface ComposedApp {
   readonly dispose: () => Promise<void>;
   readonly captureModeEnabled: boolean;
 }
+
+const MIB = 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES = 32 * MIB;
 
 const buildPool = async (
   config: AppConfig,
@@ -275,22 +282,6 @@ export const composeApp = async (config: AppConfig): Promise<ComposedApp> => {
     '/v1/messages',
     createOutcomeObserver({ store: messageLogStore, errorSink: messageLogErrorSink }),
   );
-  // 32MB matches the Anthropic Messages API's own request cap. The previous
-  // 4MB sat right at the JSON size of a 1M-context Claude Code session, so
-  // long sessions hit 413 (Content-Length reject, 0ms) until compaction —
-  // 28 rows in messages_log, all claude-cli, 2026-07-30..10-04 (#165). Caddyfile
-  // `request_body max_size` mirrors this value; change both together.
-  app.use(
-    '/v1/messages',
-    bodyLimit({
-      maxSize: 32 * 1024 * 1024,
-      onError: (c) =>
-        c.json(
-          { error: { type: 'invalid_request', message: 'request body too large (>32MB)' } },
-          413,
-        ),
-    }),
-  );
   // Fan-out defenses, shared across BOTH inference paths — /v1/messages and the
   // /v1/models discovery GET. Same middleware instances → one per-IP token
   // bucket, one per-key ceiling, and one global ceiling spanning both routes, so
@@ -299,8 +290,9 @@ export const composeApp = async (config: AppConfig): Promise<ComposedApp> => {
   // legitimate /v1/messages traffic. /v1/models used to skip these entirely
   // (persona R1 adversary/watchdog HIGH). Order within the trio: per-IP →
   // per-key (clear "your slot quota" error before the shared pool) → global.
-  // perSecond=0 / max<=0 disables each. bodyLimit stays messages-only above
-  // (a GET /v1/models has no body).
+  // perSecond=0 / max<=0 disables each. They run before bodyLimit so a
+  // rejected request is turned away before its body is buffered (#190). The
+  // body budget below is messages-only: a GET /v1/models has no body.
   const ipRateLimiter = createIpRateLimiter({ perSecond: config.perIpRateLimitPerSecond });
   const perKeyLimiter = createPerKeyConcurrencyLimiter(config.maxConcurrentRequestsPerKey);
   const globalLimiter = createConcurrencyLimiter(config.maxConcurrentRequests);
@@ -309,6 +301,30 @@ export const composeApp = async (config: AppConfig): Promise<ComposedApp> => {
     app.use(inferencePath, perKeyLimiter);
     app.use(inferencePath, globalLimiter);
   }
+  app.use(
+    '/v1/messages',
+    createBodyBudgetLimiter({
+      maxBytes: config.maxInflightBodyMb * MIB,
+      maxBytesPerKey: config.maxInflightBodyMbPerKey * MIB,
+      maxRequestBytes: MAX_REQUEST_BODY_BYTES,
+    }),
+  );
+  // 32MB matches the Anthropic Messages API's own request cap. The previous
+  // 4MB sat right at the JSON size of a 1M-context Claude Code session, so
+  // long sessions hit 413 (Content-Length reject, 0ms) until compaction —
+  // 28 rows in messages_log, all claude-cli, 2026-07-30..10-04 (#165). Caddyfile
+  // `request_body max_size` mirrors this value; change both together.
+  app.use(
+    '/v1/messages',
+    bodyLimit({
+      maxSize: MAX_REQUEST_BODY_BYTES,
+      onError: (c) =>
+        c.json(
+          { error: { type: 'invalid_request', message: 'request body too large (>32MB)' } },
+          413,
+        ),
+    }),
+  );
   app.post(
     '/v1/messages',
     createMessagesHandler({
@@ -499,6 +515,12 @@ export const composeApp = async (config: AppConfig): Promise<ComposedApp> => {
     log.info(
       `[claude-for-you] daily limit/key: ${config.dailyTokenLimitPerKey || 'unlimited'}; ` +
         `subscription threshold: ${config.globalSubscriptionThresholdTokens || 'disabled'}`,
+    );
+    log.info(
+      `[claude-for-you] concurrency: ${config.maxConcurrentRequests || 'unlimited'} global, ` +
+        `${config.maxConcurrentRequestsPerKey || 'unlimited'}/key; ` +
+        `in-flight body budget: ${config.maxInflightBodyMb ? `${config.maxInflightBodyMb}MiB` : 'disabled'} global, ` +
+        `${config.maxInflightBodyMbPerKey ? `${config.maxInflightBodyMbPerKey}MiB` : 'disabled'}/key`,
     );
     const canarySnap = canary.snapshot();
     if (canarySnap.active) {

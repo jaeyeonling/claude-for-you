@@ -37,7 +37,7 @@
 	# rest. If you need true per-IP rate limiting, install the community
 	# `caddy-ratelimit` module — the default Caddy build does not ship it.
 	# MiB, not MB: go-humanize parses `MB` as SI (32,000,000) while Hono's
-	# bodyLimit in src/app.ts is 32 * 1024 * 1024. Same unit, same boundary.
+	# bodyLimit in src/app.ts is MAX_REQUEST_BODY_BYTES (32 MiB). Same unit, same boundary.
 	request_body {
 		max_size 32MiB
 	}

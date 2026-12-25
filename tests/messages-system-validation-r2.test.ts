@@ -43,6 +43,8 @@ const baseConfig = (overrides: Partial<AppConfig> = {}): AppConfig =>
     databaseUrl: null,
     globalSubscriptionThresholdTokens: 0,
     maxConcurrentRequests: 8,
+    maxInflightBodyMb: 0,
+    maxInflightBodyMbPerKey: 0,
     perIpRateLimitPerSecond: 0,
     pacingMinGapMs: 0,
     accountUuidOverride: 'test-uuid',

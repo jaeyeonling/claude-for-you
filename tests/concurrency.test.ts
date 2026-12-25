@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import {
+  createBodyBudgetLimiter,
   createConcurrencyLimiter,
   createPerKeyConcurrencyLimiter,
+  holdSlotUntil,
 } from '../src/proxy/concurrency.js';
 import { DomainError } from '../src/lib/errors.js';
 
@@ -189,5 +191,278 @@ describe('createPerKeyConcurrencyLimiter', () => {
     gate1.resolve();
     gate2.resolve();
     await Promise.all([hold1, hold2]);
+  });
+});
+
+const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+
+const withDomainErrors = (app: Hono): Hono => {
+  app.onError((err, c) => {
+    if (err instanceof DomainError) {
+      const res = c.text(err.message, err.status as 429);
+      for (const [name, value] of Object.entries(err.headers ?? {})) res.headers.set(name, value);
+      return res;
+    }
+    return c.text('boom', 500);
+  });
+  return app;
+};
+
+describe('holdSlotUntil', () => {
+  const buildStreamingApp = (
+    limiter: ReturnType<typeof createConcurrencyLimiter>,
+    streamEnd: Promise<void>,
+  ): Hono => {
+    const app = new Hono();
+    app.use('*', async (c, next) => {
+      c.set('user', { name: c.req.header('x-test-key') ?? 'anon', role: 'user' });
+      await next();
+    });
+    app.use('*', limiter);
+    app.get('/stream', (c) => {
+      holdSlotUntil(c, streamEnd);
+      return c.text('headers sent');
+    });
+    app.get('/fail-after-hold', (c) => {
+      holdSlotUntil(c, streamEnd);
+      throw new Error('handler blew up');
+    });
+    return withDomainErrors(app);
+  };
+
+  test('global slot stays taken after the handler returns, until the stream ends', async () => {
+    const end = defer();
+    const app = buildStreamingApp(createConcurrencyLimiter(1), end.promise);
+    expect((await app.request('/stream')).status).toBe(200);
+    expect((await app.request('/stream')).status).toBe(429);
+    end.resolve();
+    await tick();
+    expect((await app.request('/stream')).status).toBe(200);
+  });
+
+  test('per-key slot stays taken until the stream ends, other keys unaffected', async () => {
+    const end = defer();
+    const app = buildStreamingApp(createPerKeyConcurrencyLimiter(1), end.promise);
+    const as = (key: string) => app.request('/stream', { headers: { 'x-test-key': key } });
+    expect((await as('alice')).status).toBe(200);
+    expect((await as('alice')).status).toBe(429);
+    expect((await as('bob')).status).toBe(200);
+    end.resolve();
+    await tick();
+    expect((await as('alice')).status).toBe(200);
+  });
+
+  test('a rejected stream-end promise still frees the slot', async () => {
+    const app = buildStreamingApp(
+      createConcurrencyLimiter(1),
+      Promise.reject(new Error('upstream reset')),
+    );
+    expect((await app.request('/stream')).status).toBe(200);
+    await tick();
+    expect((await app.request('/stream')).status).toBe(200);
+  });
+
+  test('a handler that throws after registering a hold keeps the slot until the hold settles', async () => {
+    const end = defer();
+    const app = buildStreamingApp(createConcurrencyLimiter(1), end.promise);
+    expect((await app.request('/fail-after-hold')).status).toBe(500);
+    expect((await app.request('/stream')).status).toBe(429);
+    end.resolve();
+    await tick();
+    expect((await app.request('/stream')).status).toBe(200);
+  });
+});
+
+describe('holdSlotUntil — composition', () => {
+  const withUser = (app: Hono): Hono => {
+    app.use('*', async (c, next) => {
+      c.set('user', { name: 'alice', role: 'user' });
+      await next();
+    });
+    return app;
+  };
+
+  test('a second hold extends the first: the slot frees only when both settle', async () => {
+    const first = defer();
+    const second = defer();
+    const app = withUser(new Hono());
+    app.use('*', createConcurrencyLimiter(1));
+    app.get('/', (c) => {
+      holdSlotUntil(c, first.promise);
+      holdSlotUntil(c, second.promise);
+      return c.text('ok');
+    });
+    withDomainErrors(app);
+    expect((await app.request('/')).status).toBe(200);
+    second.resolve();
+    await tick();
+    expect((await app.request('/')).status).toBe(429);
+    first.resolve();
+    await tick();
+    await tick();
+    expect((await app.request('/')).status).toBe(200);
+  });
+
+  test('one hold releases the per-key slot, the global slot and the body charge together', async () => {
+    const end = defer();
+    const app = withUser(new Hono());
+    app.use('*', createPerKeyConcurrencyLimiter(1));
+    app.use('*', createConcurrencyLimiter(1));
+    app.use('*', createBodyBudgetLimiter({ maxBytes: 10, maxBytesPerKey: 0, maxRequestBytes: 100 }));
+    app.post('/', (c) => {
+      holdSlotUntil(c, end.promise);
+      return c.text('ok');
+    });
+    withDomainErrors(app);
+    const send = () => app.request('/', { method: 'POST', headers: { 'content-length': '10' } });
+    expect((await send()).status).toBe(200);
+    expect((await send()).status).toBe(429);
+    end.resolve();
+    await tick();
+    expect((await send()).status).toBe(200);
+  });
+
+  test('a pending hold does not keep the request Context reachable', async () => {
+    const end = defer();
+    let collected = 0;
+    const registry = new FinalizationRegistry<void>(() => {
+      collected += 1;
+    });
+    const app = withUser(new Hono());
+    app.use('*', createPerKeyConcurrencyLimiter(100));
+    app.use('*', createConcurrencyLimiter(100));
+    app.use('*', createBodyBudgetLimiter({ maxBytes: 1e9, maxBytesPerKey: 1e9, maxRequestBytes: 100 }));
+    app.post('/', (c) => {
+      registry.register(c, undefined);
+      holdSlotUntil(c, end.promise);
+      return c.text('ok');
+    });
+    for (let i = 0; i < 20; i++) {
+      await app.request('/', { method: 'POST', headers: { 'content-length': '10' } });
+    }
+    for (let i = 0; i < 10 && collected < 20; i++) {
+      Bun.gc(true);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(collected).toBeGreaterThanOrEqual(18);
+    end.resolve();
+  });
+});
+
+describe('createConcurrencyLimiter — rejection shape', () => {
+  test('the global 429 carries Retry-After', async () => {
+    const end = defer();
+    const app = new Hono();
+    app.use('*', createConcurrencyLimiter(1));
+    app.get('/', (c) => {
+      holdSlotUntil(c, end.promise);
+      return c.text('ok');
+    });
+    withDomainErrors(app);
+    expect((await app.request('/')).status).toBe(200);
+    const blocked = await app.request('/');
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get('retry-after')).toBe('2');
+    end.resolve();
+  });
+});
+
+describe('createBodyBudgetLimiter', () => {
+  const MB = 1024 * 1024;
+  const buildBudgetApp = (
+    opts: { maxBytes: number; maxBytesPerKey: number },
+    streamEnd: Promise<void>,
+  ): Hono => {
+    const app = new Hono();
+    app.use('*', async (c, next) => {
+      c.set('user', { name: c.req.header('x-test-key') ?? 'anon', role: 'user' });
+      await next();
+    });
+    app.use('*', createBodyBudgetLimiter({ ...opts, maxRequestBytes: 32 * MB }));
+    app.post('/', (c) => {
+      holdSlotUntil(c, streamEnd);
+      return c.text('ok');
+    });
+    return withDomainErrors(app);
+  };
+  const post = (app: Hono, bytes: number | null, key = 'alice') =>
+    app.request('/', {
+      method: 'POST',
+      headers: {
+        'x-test-key': key,
+        ...(bytes === null ? {} : { 'content-length': String(bytes) }),
+      },
+    });
+
+  test('both ceilings 0 is a no-op', async () => {
+    const app = buildBudgetApp({ maxBytes: 0, maxBytesPerKey: 0 }, defer().promise);
+    expect((await post(app, 30 * MB)).status).toBe(200);
+    expect((await post(app, 30 * MB)).status).toBe(200);
+  });
+
+  test('rejects the request that would exceed the global ceiling, with Retry-After', async () => {
+    const end = defer();
+    const app = buildBudgetApp({ maxBytes: 10 * MB, maxBytesPerKey: 0 }, end.promise);
+    expect((await post(app, 6 * MB)).status).toBe(200);
+    expect((await post(app, 4 * MB)).status).toBe(200);
+    const blocked = await post(app, 1);
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get('retry-after')).toBe('2');
+    end.resolve();
+    await tick();
+    expect((await post(app, 6 * MB)).status).toBe(200);
+  });
+
+  test('admits one body larger than the ceiling when nothing else is in flight', async () => {
+    const end = defer();
+    const app = buildBudgetApp({ maxBytes: 10 * MB, maxBytesPerKey: 0 }, end.promise);
+    expect((await post(app, 30 * MB)).status).toBe(200);
+    expect((await post(app, 1)).status).toBe(429);
+  });
+
+  test('per-key ceiling stops one key while another key still fits under the global one', async () => {
+    const end = defer();
+    const app = buildBudgetApp({ maxBytes: 10 * MB, maxBytesPerKey: 6 * MB }, end.promise);
+    expect((await post(app, 5 * MB, 'alice')).status).toBe(200);
+    expect((await post(app, 2 * MB, 'alice')).status).toBe(429);
+    expect((await post(app, 2 * MB, 'bob')).status).toBe(200);
+  });
+
+  test('a chunked request is charged the unknown-length cost even if it also declares a small Content-Length', async () => {
+    const end = defer();
+    const app = buildBudgetApp({ maxBytes: 40 * MB, maxBytesPerKey: 0 }, end.promise);
+    const chunked = () =>
+      app.request('/', {
+        method: 'POST',
+        headers: { 'x-test-key': 'alice', 'transfer-encoding': 'chunked', 'content-length': '1' },
+      });
+    expect((await chunked()).status).toBe(200);
+    expect((await chunked()).status).toBe(429);
+  });
+
+  test('a declared Content-Length above the per-request maximum passes through uncharged, even when the budget is full', async () => {
+    const end = defer();
+    const app = buildBudgetApp({ maxBytes: 40 * MB, maxBytesPerKey: 0 }, end.promise);
+    expect((await post(app, 32 * MB)).status).toBe(200);
+    expect((await post(app, 8 * MB)).status).toBe(200);
+    expect((await post(app, 5000 * MB)).status).toBe(200);
+    expect((await post(app, 5000 * MB)).status).toBe(200);
+    expect((await post(app, 2)).status).toBe(429);
+  });
+
+  test('the first request of a key is admitted over the per-key ceiling, the second is not', async () => {
+    const end = defer();
+    const app = buildBudgetApp({ maxBytes: 0, maxBytesPerKey: 8 * MB }, end.promise);
+    expect((await post(app, 30 * MB, 'alice')).status).toBe(200);
+    expect((await post(app, 1, 'alice')).status).toBe(429);
+    expect((await post(app, 30 * MB, 'bob')).status).toBe(200);
+  });
+
+  test('a request without a usable Content-Length is charged the unknown-length cost', async () => {
+    const end = defer();
+    const app = buildBudgetApp({ maxBytes: 40 * MB, maxBytesPerKey: 0 }, end.promise);
+    expect((await post(app, null)).status).toBe(200);
+    expect((await post(app, 10 * MB)).status).toBe(429);
+    expect((await post(app, 8 * MB)).status).toBe(200);
   });
 });
