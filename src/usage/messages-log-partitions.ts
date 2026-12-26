@@ -110,18 +110,24 @@ export const adoptLegacyTable = async (sql: Sql, now: Date): Promise<Date | null
 };
 
 export const ensurePartitions = async (sql: Sql, now: Date): Promise<void> => {
+  const existing = await listPartitions(sql);
   const today = startOfUtcDay(now).getTime();
   for (let i = 0; i <= PARTITIONS_AHEAD; i++) {
     const from = new Date(today + i * DAY_MS);
     const to = new Date(today + (i + 1) * DAY_MS);
+    const name = partitionName(from);
+    // The adopted legacy partition ends at a UTC midnight after the cut-over,
+    // so it already covers the first day or two of this window.
+    const covered = existing.some(
+      (p) => p.name === name || (p.name === LEGACY_PARTITION && p.upper.getTime() > from.getTime()),
+    );
+    if (covered) continue;
     try {
       await runDdl(
         sql,
-        `CREATE TABLE IF NOT EXISTS ${partitionName(from)} PARTITION OF messages_log FOR VALUES FROM (${literal(from)}) TO (${literal(to)})`,
+        `CREATE TABLE IF NOT EXISTS ${name} PARTITION OF messages_log FOR VALUES FROM (${literal(from)}) TO (${literal(to)})`,
       );
     } catch (err) {
-      // The adopted legacy partition ends at a UTC midnight after the cut-over,
-      // so it already covers the first day or two of this window.
       if (!isPartitionOverlap(err)) throw err;
     }
   }
