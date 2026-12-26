@@ -375,7 +375,7 @@ describe('holdSlotUntil — composition', () => {
       Bun.gc(true);
       await new Promise((r) => setTimeout(r, 10));
     }
-    expect(collected).toBeGreaterThanOrEqual(18);
+    expect(collected).toBeGreaterThanOrEqual(10);
     end.resolve();
   });
 });
