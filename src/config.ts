@@ -47,6 +47,8 @@ export type AppConfig = Readonly<{
    * set; set `MESSAGES_LOG_ENABLED=false` to opt out. No-op when DATABASE_URL
    * is unset (no place to write). */
   messagesLogEnabled: boolean;
+  /** Whole UTC days of `messages_log` rows to keep (#194). 0 keeps everything. */
+  messagesLogRetentionDays: number;
   /** S3 bucket holding archived `messages_log` bodies (#150). Null disables the
    * admin read-back path — the detail page then shows the object key and a
    * copy-paste command instead of an inline view. The archiver itself runs as a
@@ -148,6 +150,11 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): AppConfig => {
     accountsPath: env.ACCOUNTS_PATH ?? './data/accounts.json',
     tlsIp: env.TLS_IP && env.TLS_IP.length > 0 ? env.TLS_IP : null,
     messagesLogEnabled: (env.MESSAGES_LOG_ENABLED ?? 'true').toLowerCase() !== 'false',
+    messagesLogRetentionDays: nonNegativeNumber(
+      'MESSAGES_LOG_RETENTION_DAYS',
+      env.MESSAGES_LOG_RETENTION_DAYS,
+      7,
+    ),
     messagesLogArchiveBucket:
       env.MESSAGES_LOG_ARCHIVE_BUCKET && env.MESSAGES_LOG_ARCHIVE_BUCKET.length > 0
         ? env.MESSAGES_LOG_ARCHIVE_BUCKET

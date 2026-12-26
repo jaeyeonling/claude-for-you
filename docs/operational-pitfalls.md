@@ -532,6 +532,18 @@ aws rds describe-db-instances --db-instance-identifier claude-for-you-db \
 
 ---
 
+## messages_log 보존 기간 — 일 단위 파티션 (#194)
+
+`messages_log`는 `ts` 기준 UTC 일 단위 range 파티션이다. 앱이 부팅 때와 한 시간마다 오늘부터 이틀 뒤까지의 파티션(`messages_log_pYYYYMMDD`)을 만들고, 범위 전체가 `MESSAGES_LOG_RETENTION_DAYS`(기본 7, 0이면 무기한)보다 오래된 파티션을 `DROP` 한다. 그래서 오늘과 그 앞 7일이 남는다.
+
+왜 `DELETE`가 아니라 파티션인가: 본문은 TOAST에 있고, 행을 지우거나 본문을 NULL로 바꾸면 행당 백여 개의 TOAST 조각이 죽는다. 이를 치우는 autovacuum이 232GB 테이블에서 한 번 돌 때마다 `db.t4g.micro`의 `EBSByteBalance%`를 60포인트 넘게 썼고(2026-12-26 실측 67% → 2%), 그렇게 비운 공간도 볼륨으로 돌아오지 않는다. 파티션 `DROP`은 죽은 조각을 만들지 않고 공간을 즉시 돌려준다.
+
+- **기존 배포의 전환**: 파티션이 아닌 `messages_log`를 만나면 부팅 때 `messages_log_legacy`로 이름을 바꿔 첫 파티션(`MINVALUE` ~ 다음 날 00:00 UTC)으로 붙인다. 본문을 복사하거나 읽지 않는다(행 heap 한 번 스캔과 `id` 인덱스 생성뿐). 이 파티션은 전환 7일 뒤에 통째로 지워진다. 그 전에 공간이 급하면 `DROP TABLE messages_log_legacy`를 직접 실행해도 된다(전환 이전 기록이 전부 사라진다).
+- **`id`는 더 이상 primary key가 아니다**: 파티션 테이블의 unique 인덱스는 파티션 키를 포함해야 한다. `id`는 일반 인덱스로 조회한다.
+- **파티션이 없는 날짜의 INSERT**: 유지보수가 며칠 밀려 파티션이 없으면 `record()`가 그 날짜의 파티션을 만들고 한 번 재시도한다.
+- **확인**: 앱 로그의 `[messages-log] dropped expired partition …`, `[messages-log] partition maintenance failed: …`. 파티션 목록은 `SELECT inhrelid::regclass FROM pg_inherits WHERE inhparent = 'messages_log'::regclass`.
+- **콜드 스토리지와의 관계**: 아카이버(#150)는 14일 지난 행을 대상으로 하므로, 보존 기간이 14일보다 짧으면 옮길 행이 없다. 본문을 더 오래 두려면 `MESSAGES_LOG_RETENTION_DAYS`를 늘리거나 0으로 두고 아래 절차를 쓴다.
+
 ## messages_log 콜드 스토리지 운영 (#150)
 
 본문(`request_body`/`response_body`)만 S3로 옮기고 행은 **stub으로 남긴다**. 목록·검색·집계는 영구히 살아 있고, 상세 화면은 S3에서 본문을 지연 로드한다. 용량은 ~99% 줄어든다.

@@ -9,6 +9,15 @@ import type {
 } from "./messages-log.js";
 import { extractPreview, sanitizeJsonValue } from "./messages-log.js";
 import type { ArchivableRow, ArchiveSource } from "./messages-log-archive.js";
+import {
+  adoptLegacyTable,
+  dropExpiredPartitions,
+  ensurePartitions,
+} from "./messages-log-partitions.js";
+import { log } from "../lib/logger.js";
+
+const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
+const NO_PARTITION_FOR_ROW = "23514";
 
 /**
  * Postgres-backed MessageLogStore.
@@ -17,10 +26,10 @@ import type { ArchivableRow, ArchiveSource } from "./messages-log-archive.js";
  * Writes are fire-and-forget from the proxy (see `proxy/messages.ts`) — a DB
  * outage must NOT break user-visible traffic.
  *
- * Row size note: with 1M-context bodies a single row can be multiple MB.
- * JSONB columns are TOAST-compressed transparently, but unbounded retention +
- * heavy users means the table can grow fast. The operator must plan for
- * pg_repack / partition pruning out-of-band — this module has no TTL.
+ * Row size note: with 1M-context bodies a single row can be multiple MB, so
+ * the table is range-partitioned by UTC day and whole partitions older than
+ * `retentionDays` are dropped (#194). Dropping returns the space at once and
+ * leaves no dead TOAST tuples for autovacuum to walk.
  *
  * postgres.js pool sized at 2: writes are mostly serialized (single proxy
  * container) and admin queries are rare. Bumping the pool buys little while
@@ -30,6 +39,9 @@ import type { ArchivableRow, ArchiveSource } from "./messages-log-archive.js";
 
 export interface PostgresMessageLogStoreParams {
   readonly databaseUrl: string;
+  /** Whole UTC days of rows to keep; 0 keeps everything. Defaults to 0. */
+  readonly retentionDays?: number;
+  readonly now?: () => Date;
 }
 
 interface DetailRow {
@@ -121,11 +133,15 @@ export const createPostgresMessageLogStore = async (
     max: 2,
     idle_timeout: 30,
     connect_timeout: 10,
+    onnotice: () => {},
   });
+
+  const now = params.now ?? (() => new Date());
+  const retentionDays = params.retentionDays ?? 0;
 
   await sql`
     CREATE TABLE IF NOT EXISTS messages_log (
-      id UUID PRIMARY KEY,
+      id UUID NOT NULL,
       ts TIMESTAMPTZ NOT NULL,
       user_name TEXT NOT NULL,
       model TEXT,
@@ -149,7 +165,7 @@ export const createPostgresMessageLogStore = async (
       error_message TEXT,
       served_by TEXT,
       bypass_metadata JSONB
-    )
+    ) PARTITION BY RANGE (ts)
   `;
   // Idempotent ALTERs for older deployments (table predates the column).
   // IF NOT EXISTS keeps the create path above and the migration path here
@@ -167,6 +183,10 @@ export const createPostgresMessageLogStore = async (
   // like "archiving mysteriously does nothing" while the table keeps growing.
   // Idempotent: a no-op once the column is already nullable.
   await sql`ALTER TABLE messages_log ALTER COLUMN request_body DROP NOT NULL`;
+  if (await adoptLegacyTable(sql, now())) {
+    log.info("[messages-log] attached the unpartitioned table as the first partition");
+  }
+  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_id ON messages_log (id)`;
   // Indexes: ts-desc is the dashboard's default scan; (user, ts) accelerates
   // per-user views; status-partial gates the "errors only" filter without
   // bloating the index for the 2xx majority.
@@ -197,6 +217,20 @@ export const createPostgresMessageLogStore = async (
     // falls back to a seq scan, which is fine until the table grows large.
   }
 
+  const maintain = async (): Promise<void> => {
+    await ensurePartitions(sql, now());
+    for (const name of await dropExpiredPartitions(sql, now(), retentionDays)) {
+      log.info(`[messages-log] dropped expired partition ${name}`);
+    }
+  };
+  await maintain();
+  const maintenanceTimer = setInterval(() => {
+    maintain().catch((err: unknown) => {
+      log.warn(`[messages-log] partition maintenance failed: ${String(err)}`);
+    });
+  }, MAINTENANCE_INTERVAL_MS);
+  maintenanceTimer.unref();
+
   return Object.freeze({
     async record(entry: MessageLogRecord): Promise<void> {
       // Strip NUL (U+0000) before handing off to JSONB. Postgres TEXT/JSONB
@@ -220,7 +254,7 @@ export const createPostgresMessageLogStore = async (
       // SerializableParameter set, not `unknown`. Our sanitizer returns
       // `unknown` by contract (it operates over arbitrary JSON shapes).
       // The runtime contract is JSON-serializable, so the cast is sound.
-      await sql`
+      const insert = () => sql`
         INSERT INTO messages_log (
           id, ts, user_name, model, status, streaming, duration_ms,
           input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
@@ -242,6 +276,13 @@ export const createPostgresMessageLogStore = async (
           ${entry.source ?? null}
         )
       `;
+      try {
+        await insert();
+      } catch (err) {
+        if ((err as { code?: string }).code !== NO_PARTITION_FOR_ROW) throw err;
+        await ensurePartitions(sql, entry.ts);
+        await insert();
+      }
     },
 
     async list(filters: ListFilters): Promise<readonly MessageLogSummary[]> {
@@ -290,6 +331,7 @@ export const createPostgresMessageLogStore = async (
     },
 
     async close(): Promise<void> {
+      clearInterval(maintenanceTimer);
       await sql.end({ timeout: 5 });
     },
   });

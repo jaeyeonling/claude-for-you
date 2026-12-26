@@ -174,7 +174,10 @@ const buildMessageLogStore = async (config: AppConfig): Promise<MessageLogStore>
   if (!config.messagesLogEnabled || !config.databaseUrl) {
     return createNullMessageLogStore();
   }
-  return createPostgresMessageLogStore({ databaseUrl: config.databaseUrl });
+  return createPostgresMessageLogStore({
+    databaseUrl: config.databaseUrl,
+    retentionDays: config.messagesLogRetentionDays,
+  });
 };
 
 export const composeApp = async (config: AppConfig): Promise<ComposedApp> => {
