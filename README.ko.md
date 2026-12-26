@@ -132,6 +132,7 @@ terraform 모듈이 프로비저닝하는 것: EC2 (t3.micro, AL2023, IMDSv2 강
 | `MAX_CONCURRENT_REQUESTS` | `64` | 진행 중 요청 수의 전역 상한. 스트리밍 요청은 업스트림 스트림이 끝날 때까지 센다. 초과 시 429 + `Retry-After`. |
 | `MAX_CONCURRENT_REQUESTS_PER_KEY` | `32` | 같은 상한을 API 키별로. 한 키가 전체 슬롯을 차지하지 못하게 한다. `0` = 끔. |
 | `MAX_INFLIGHT_BODY_MB` / `MAX_INFLIGHT_BODY_MB_PER_KEY` | `0` (끔) | 진행 중인 `/v1/messages` 요청 본문 크기 합계의 상한(MiB), 전역 / 키별. 초과 시 429 + `Retry-After`. |
+| `MESSAGES_LOG_RETENTION_DAYS` | `7` | `messages_log`(요청·응답 본문 전체) 보존 일수(정수): 오늘과 그 앞 N일(UTC). UTC 일 단위 파티션이며 기한이 지난 파티션은 삭제된다. `0`이면 무기한. **업그레이드 시 기존 기록 삭제:** 기존 테이블은 파티션 하나가 되어 업그레이드 약 일주일 뒤에 통째로 지워진다. 남기려면 배포 전에 `0`으로 둔다. |
 | `PER_IP_RATE_LIMIT_PER_SECOND` | `0` (off) | `/v1/messages`의 per-IP 토큰 버킷. burst = 2배. Caddy의 `rate_limit` 모듈 없이도 방어. |
 | `TOKEN_STORE_PATH` | `./data/tokens.json` | OAuth 매니저가 refreshed token을 영속화하는 경로. 컨테이너에선 볼륨으로 마운트. |
 | `DISCORD_WEBHOOK_URL` | _(선택)_ | 주 알람 채널. |

@@ -132,6 +132,7 @@ The terraform module provisions: EC2 (t3.micro, AL2023, IMDSv2 required, SSM-onl
 | `MAX_CONCURRENT_REQUESTS` | `64` | Global cap on in-flight requests. A streaming request counts until its upstream stream ends. 429 + `Retry-After` once exceeded. |
 | `MAX_CONCURRENT_REQUESTS_PER_KEY` | `32` | Same cap per API key, so one key cannot take every slot. `0` = off. |
 | `MAX_INFLIGHT_BODY_MB` / `MAX_INFLIGHT_BODY_MB_PER_KEY` | `0` (off) | Ceiling in MiB on the summed request-body size of in-flight `/v1/messages` requests, global / per key. 429 + `Retry-After` once exceeded. |
+| `MESSAGES_LOG_RETENTION_DAYS` | `7` | Whole days of `messages_log` rows (full request/response bodies) to keep: today plus the previous N UTC days. The table is partitioned by UTC day and expired partitions are dropped. `0` keeps everything. **Upgrading deletes history:** an existing table becomes one partition and is dropped about a week after the upgrade; set `0` before deploying to keep it. |
 | `PER_IP_RATE_LIMIT_PER_SECOND` | `0` (off) | Per-IP token bucket on `/v1/messages`. Burst = 2×. Defense-in-depth when behind Caddy without the `rate_limit` module. |
 | `TOKEN_STORE_PATH` | `./data/tokens.json` | Where the OAuth manager persists refreshed tokens. Mount as a volume in containers. |
 | `DISCORD_WEBHOOK_URL` | _(optional)_ | Primary alert channel. |

@@ -27,3 +27,16 @@ describe('loadConfig — limiter settings', () => {
     expect(() => loadConfig({ ...BASE, [name]: value })).toThrow(name);
   });
 });
+
+describe('loadConfig — messages_log retention', () => {
+  test('defaults to 7 days, and 0 keeps everything', () => {
+    expect(loadConfig({ ...BASE }).messagesLogRetentionDays).toBe(7);
+    expect(loadConfig({ ...BASE, MESSAGES_LOG_RETENTION_DAYS: '0' }).messagesLogRetentionDays).toBe(0);
+  });
+
+  test.each(['0.5', '-1', '7d'])('%s refuses to boot instead of deleting more than asked', (value) => {
+    expect(() => loadConfig({ ...BASE, MESSAGES_LOG_RETENTION_DAYS: value })).toThrow(
+      'MESSAGES_LOG_RETENTION_DAYS',
+    );
+  });
+});

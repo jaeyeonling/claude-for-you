@@ -1,4 +1,5 @@
 import { ConfigError } from './lib/errors.js';
+import { DEFAULT_RETENTION_DAYS } from './usage/messages-log-partitions.js';
 
 export type ApiKeyEntry = Readonly<{
   name: string;
@@ -47,6 +48,8 @@ export type AppConfig = Readonly<{
    * set; set `MESSAGES_LOG_ENABLED=false` to opt out. No-op when DATABASE_URL
    * is unset (no place to write). */
   messagesLogEnabled: boolean;
+  /** Whole UTC days of `messages_log` rows to keep (#194). 0 keeps everything. */
+  messagesLogRetentionDays: number;
   /** S3 bucket holding archived `messages_log` bodies (#150). Null disables the
    * admin read-back path — the detail page then shows the object key and a
    * copy-paste command instead of an inline view. The archiver itself runs as a
@@ -75,6 +78,12 @@ const nonNegativeNumber = (name: string, raw: string | undefined, fallback: numb
     throw ConfigError(`${name} must be a non-negative number (got "${raw}")`);
   }
   return value;
+};
+
+const wholeDays = (name: string, raw: string | undefined, fallback: number): number => {
+  const days = nonNegativeNumber(name, raw, fallback);
+  if (!Number.isInteger(days)) throw ConfigError(`${name} must be a whole number of days (got "${raw}")`);
+  return days;
 };
 
 const parseApiKeys = (raw: string | undefined): readonly ApiKeyEntry[] => {
@@ -148,6 +157,11 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): AppConfig => {
     accountsPath: env.ACCOUNTS_PATH ?? './data/accounts.json',
     tlsIp: env.TLS_IP && env.TLS_IP.length > 0 ? env.TLS_IP : null,
     messagesLogEnabled: (env.MESSAGES_LOG_ENABLED ?? 'true').toLowerCase() !== 'false',
+    messagesLogRetentionDays: wholeDays(
+      'MESSAGES_LOG_RETENTION_DAYS',
+      env.MESSAGES_LOG_RETENTION_DAYS,
+      DEFAULT_RETENTION_DAYS,
+    ),
     messagesLogArchiveBucket:
       env.MESSAGES_LOG_ARCHIVE_BUCKET && env.MESSAGES_LOG_ARCHIVE_BUCKET.length > 0
         ? env.MESSAGES_LOG_ARCHIVE_BUCKET

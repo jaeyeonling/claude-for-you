@@ -19,6 +19,7 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/), 
 
 ### Changed
 
+- **BREAKING:** `messages_log` now keeps 7 days by default (`MESSAGES_LOG_RETENTION_DAYS`). On the first boot an existing table is attached as one partition, and every row from before the upgrade is deleted about a week later. Set `MESSAGES_LOG_RETENTION_DAYS=0` in `.env` **before** deploying to keep everything.
 - Usage tracking moved from SQLite on EBS → PostgreSQL (local dev: docker compose profile; production: RDS).
 - Terraform: replaced SSH key pair access with AWS Systems Manager Session Manager. Port 22 is no longer open.
 - Terraform: added RDS Postgres (`db.t4g.micro`), DB subnet group, DB security group, and two SSM Parameter Store SecureStrings (`/claude-for-you/env`, `/claude-for-you/database-url`).
