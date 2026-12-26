@@ -538,14 +538,14 @@ aws rds describe-db-instances --db-instance-identifier claude-for-you-db \
 
 왜 `DELETE`가 아니라 파티션인가: 본문은 TOAST에 있고, 행을 지우거나 본문을 NULL로 바꾸면 행당 백여 개의 TOAST 조각이 죽는다. 이를 치우는 autovacuum이 232GB 테이블에서 한 번 돌 때마다 `db.t4g.micro`의 `EBSByteBalance%`를 60포인트 넘게 썼고(2026-12-26 실측 67% → 2%), 그렇게 비운 공간도 볼륨으로 돌아오지 않는다. 파티션 `DROP`은 죽은 조각을 만들지 않고 공간을 즉시 돌려준다.
 
-- **기존 배포의 전환**: 파티션이 아닌 `messages_log`를 만나면 부팅 때 `messages_log_legacy`로 이름을 바꿔 첫 파티션(`MINVALUE` ~ 다음 날 00:00 UTC)으로 붙인다. 본문을 복사하거나 읽지 않는다(행 heap 한 번 스캔과 `id` 인덱스 생성뿐). 이 파티션은 전환일 + 8일의 00:00 UTC 이후 첫 유지보수 때 통째로 지워진다(전환 이전 기록 전부). 남기려면 **배포 전에** `MESSAGES_LOG_RETENTION_DAYS=0`으로 둔다. 그 전에 공간이 급하면 `DROP TABLE messages_log_legacy`를 직접 실행해도 된다(전환 이전 기록이 전부 사라진다).
+- **기존 배포의 전환**: 파티션이 아닌 `messages_log`를 만나면 부팅 때 `messages_log_legacy`로 이름을 바꿔 첫 파티션(`MINVALUE` ~ 다음 날 00:00 UTC)으로 붙인다. 본문을 복사하거나 읽지 않는다(행 heap 한 번 스캔과 `id` 인덱스 생성뿐). 이 파티션은 전환일 + 8일의 00:00 UTC 이후 첫 유지보수 때 통째로 지워진다(전환 이전 기록 전부). 남기려면 **배포 전에** `MESSAGES_LOG_RETENTION_DAYS=0`으로 둔다. 그 전에 공간이 급하면 `DROP TABLE messages_log_legacy`를 직접 실행해도 된다. 이때 사라지는 것은 그 파티션의 행 전부다: 전환 이전 기록뿐 아니라 부팅 로그의 `covering rows before …` 시각 이전에 쓰인 전환 당일 기록(그리고 미래 시각으로 찍힌 행)도 포함된다. 전환 자체는 `ACCESS EXCLUSIVE` 잠금을 최대 30초 기다리고, 못 잡으면 트랜잭션이 롤백되어 부팅이 실패한다(재시작 때 다시 시도).
 - **`id`는 더 이상 primary key가 아니다**: 파티션 테이블의 unique 인덱스는 파티션 키를 포함해야 한다. `id`는 일반 인덱스로 조회한다.
 - **긴 조회와 파티션 DDL**: 파티션 생성·삭제는 부모 테이블 잠금을 기다리고, 그동안 들어온 INSERT는 그 뒤에 줄을 선다. 그래서 DDL마다 `lock_timeout` 5초를 건다. 어드민의 긴 조회가 테이블을 잡고 있으면 그 회차의 삭제는 `canceling statement due to lock timeout`으로 물러나고 다음 시간에 다시 시도한다(실측: 대기 중 INSERT 지연 최대 약 4.5초). 유지보수 실패는 부팅을 막지 않고 경고 로그만 남긴다.
 - **미래 시각 행이 있는 기존 테이블**: 전환 시 첫 파티션의 상한은 `max(ts)`의 다음 날이다. 시계가 틀렸던 행이 먼 미래에 찍혀 있으면 그날까지 모든 기록이 첫 파티션으로 들어가고 아무것도 만료되지 않는다. 부팅 로그의 `covering rows before …`와 그 뒤의 경고로 확인하고, 배포 전에 `SELECT max(ts) FROM messages_log`를 본다.
 - **파티션이 없는 날짜의 INSERT**: 유지보수가 며칠 밀려 파티션이 없으면 `record()`가 그 날짜의 파티션을 만들고 한 번 재시도한다.
 - **확인**: 앱 로그의 `[messages-log] dropped expired partition …`, `[messages-log] partition maintenance failed: …`. 파티션 목록은 `SELECT inhrelid::regclass FROM pg_inherits WHERE inhparent = 'messages_log'::regclass`.
 - **`MESSAGES_LOG_ENABLED=false`면 전환도 정리도 돌지 않는다**: null store가 쓰이므로 파티션 유지보수가 없다. 기존 테이블은 그 크기 그대로 남는다.
-- **롤백**: 전환은 자동으로 되돌려지지 않는다. 이전 버전 코드는 전환된 테이블에 그대로 쓰지만 파티션을 만들지 않으므로, 미리 만들어 둔 이틀치 파티션이 끝나면 INSERT가 `no partition of relation "messages_log" found for row`로 실패하고 그 실패는 fire-and-forget 경로에서 로그 한 줄로만 남는다. 이틀 안에 roll forward 하거나 `CREATE TABLE messages_log_pYYYYMMDD PARTITION OF messages_log FOR VALUES FROM ('…') TO ('…')`로 파티션을 직접 만든다.
+- **롤백**: 전환은 자동으로 되돌려지지 않는다. 이전 버전 코드는 전환된 테이블에 그대로 쓰지만 파티션을 만들지 않으므로, 마지막 파티션의 범위가 끝나면 INSERT가 `no partition of relation "messages_log" found for row`로 실패하고 그 실패는 fire-and-forget 경로에서 로그 한 줄로만 남는다. 롤백 직후 실제 범위를 확인한다: `SELECT inhrelid::regclass, pg_get_expr(c.relpartbound, c.oid) FROM pg_inherits JOIN pg_class c ON c.oid = inhrelid WHERE inhparent = 'messages_log'::regclass ORDER BY 1`. 유지보수가 한 번도 성공하지 못했다면 남은 범위가 이틀보다 짧을 수 있다. 가장 늦은 상한 전에 roll forward 하거나 `CREATE TABLE messages_log_pYYYYMMDD PARTITION OF messages_log FOR VALUES FROM ('…') TO ('…')`로 파티션을 직접 만든다.
 - **콜드 스토리지와의 관계**: 아카이버(#150)는 14일 지난 행을 대상으로 하므로, 보존 기간이 14일보다 짧으면 옮길 행이 없다. 본문을 더 오래 두려면 `MESSAGES_LOG_RETENTION_DAYS`를 늘리거나 0으로 두고 아래 절차를 쓴다.
 
 ## messages_log 콜드 스토리지 운영 (#150)

@@ -6,6 +6,9 @@ const DAY_MS = 86_400_000;
 const PARTITIONS_AHEAD = 2;
 const INVALID_OBJECT_DEFINITION = '42P17';
 const DDL_LOCK_TIMEOUT = '5s';
+const ADOPTION_LOCK_TIMEOUT = '30s';
+
+export const DEFAULT_RETENTION_DAYS = 7;
 
 export const LEGACY_PARTITION = 'messages_log_legacy';
 
@@ -86,6 +89,7 @@ const tableKind = async (sql: Sql): Promise<string | null> => {
 export const adoptLegacyTable = async (sql: Sql, now: Date): Promise<Date | null> => {
   if ((await tableKind(sql)) !== 'r') return null;
   return sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL lock_timeout = '${ADOPTION_LOCK_TIMEOUT}'`);
     await tx`LOCK TABLE messages_log IN ACCESS EXCLUSIVE MODE`;
     const newest = await tx<{ newest: Date | null }[]>`SELECT max(ts) AS newest FROM messages_log`;
     const latest = Math.max(now.getTime(), newest[0]?.newest?.getTime() ?? 0);
@@ -109,10 +113,15 @@ export const adoptLegacyTable = async (sql: Sql, now: Date): Promise<Date | null
   });
 };
 
-export const ensurePartitions = async (sql: Sql, now: Date): Promise<void> => {
+/** Creates the partition for `from`'s UTC day and the `daysAhead` days after it. */
+export const ensurePartitions = async (
+  sql: Sql,
+  from: Date,
+  daysAhead: number = PARTITIONS_AHEAD,
+): Promise<void> => {
   const existing = await listPartitions(sql);
-  const today = startOfUtcDay(now).getTime();
-  for (let i = 0; i <= PARTITIONS_AHEAD; i++) {
+  const today = startOfUtcDay(from).getTime();
+  for (let i = 0; i <= daysAhead; i++) {
     const from = new Date(today + i * DAY_MS);
     const to = new Date(today + (i + 1) * DAY_MS);
     const name = partitionName(from);

@@ -20,6 +20,7 @@
 import { archiveBatch, type ArchiveSource } from './messages-log-archive.js';
 import { createPostgresArchiveSource } from './messages-log-postgres.js';
 import { log } from '../lib/logger.js';
+import { DEFAULT_RETENTION_DAYS } from './messages-log-partitions.js';
 import { redact } from '../lib/redact.js';
 
 const DEFAULT_CUTOFF_DAYS = 14;
@@ -71,7 +72,9 @@ const main = async (): Promise<number> => {
     return 1;
   }
 
-  const retentionDays = Number(process.env.MESSAGES_LOG_RETENTION_DAYS);
+  const rawRetention = process.env.MESSAGES_LOG_RETENTION_DAYS;
+  const retentionDays =
+    rawRetention === undefined || rawRetention.trim() === '' ? DEFAULT_RETENTION_DAYS : Number(rawRetention);
   if (retentionDays > 0 && cutoffDays >= retentionDays) {
     log.warn(
       `[archive] MESSAGES_LOG_ARCHIVE_AFTER_DAYS=${cutoffDays} is not below MESSAGES_LOG_RETENTION_DAYS=${retentionDays}: ` +

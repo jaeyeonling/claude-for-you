@@ -1,4 +1,5 @@
 import { ConfigError } from './lib/errors.js';
+import { DEFAULT_RETENTION_DAYS } from './usage/messages-log-partitions.js';
 
 export type ApiKeyEntry = Readonly<{
   name: string;
@@ -159,7 +160,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): AppConfig => {
     messagesLogRetentionDays: wholeDays(
       'MESSAGES_LOG_RETENTION_DAYS',
       env.MESSAGES_LOG_RETENTION_DAYS,
-      7,
+      DEFAULT_RETENTION_DAYS,
     ),
     messagesLogArchiveBucket:
       env.MESSAGES_LOG_ARCHIVE_BUCKET && env.MESSAGES_LOG_ARCHIVE_BUCKET.length > 0

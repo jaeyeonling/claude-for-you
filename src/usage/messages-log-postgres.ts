@@ -232,7 +232,7 @@ export const createPostgresMessageLogStore = async (
         await insert();
       } catch (err) {
         if (pgErrorCode(err) !== NO_PARTITION_FOR_ROW) throw err;
-        await ensurePartitions(sql, entry.ts);
+        await ensurePartitions(sql, entry.ts, 0);
         await insert();
       }
     },
