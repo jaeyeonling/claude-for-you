@@ -21,24 +21,28 @@ describe('messages_log partitions — naming and expiry', () => {
 
   test('a partition expires once its whole range is older than the retention', () => {
     const partitions = [
-      { name: 'old', upper: at('2026-03-03T00:00:00Z') },
-      { name: 'edge', upper: at('2026-03-04T00:00:00Z') },
-      { name: 'kept', upper: at('2026-03-05T00:00:00Z') },
+      { schema: 'public', name: 'old', upper: at('2026-03-03T00:00:00Z') },
+      { schema: 'public', name: 'edge', upper: at('2026-03-04T00:00:00Z') },
+      { schema: 'public', name: 'kept', upper: at('2026-03-05T00:00:00Z') },
     ];
     expect(expiredPartitions(partitions, at('2026-03-11T15:00:00Z'), 7)).toEqual(['old', 'edge']);
     expect(expiredPartitions(partitions, at('2026-03-11T15:00:00Z'), 0)).toEqual([]);
+    expect(expiredPartitions(partitions, at('2026-03-11T15:00:00Z'), 0.5)).toEqual([]);
   });
 });
 
 const baseUrl = process.env.TEST_DATABASE_URL;
 
 describe.skipIf(!baseUrl)('messages_log retention against Postgres', () => {
-  const database = `retention_test_${crypto.randomUUID().replaceAll('-', '')}`;
-  const url = (): string => {
+  const suffix = crypto.randomUUID().replaceAll('-', '');
+  const database = `retention_test_${suffix}`;
+  const freshDatabase = `retention_fresh_${suffix}`;
+  const urlFor = (name: string): string => {
     const u = new URL(baseUrl as string);
-    u.pathname = `/${database}`;
+    u.pathname = `/${name}`;
     return u.toString();
   };
+  const url = (): string => urlFor(database);
   const entry = (ts: Date): MessageLogRecord => ({
     id: crypto.randomUUID(),
     ts,
@@ -79,8 +83,10 @@ describe.skipIf(!baseUrl)('messages_log retention against Postgres', () => {
   beforeAll(async () => {
     const admin = postgres(baseUrl as string, { max: 1 });
     await admin.unsafe(`CREATE DATABASE ${database}`);
+    await admin.unsafe(`CREATE DATABASE ${freshDatabase}`);
     await admin.end();
     const sql = postgres(url(), { max: 1 });
+    // Frozen copy of the table as the oldest deployments created it.
     await sql.unsafe(`
       CREATE TABLE messages_log (
         id UUID PRIMARY KEY, ts TIMESTAMPTZ NOT NULL, user_name TEXT NOT NULL, model TEXT,
@@ -101,7 +107,34 @@ describe.skipIf(!baseUrl)('messages_log retention against Postgres', () => {
   afterAll(async () => {
     const admin = postgres(baseUrl as string, { max: 1 });
     await admin.unsafe(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
+    await admin.unsafe(`DROP DATABASE IF EXISTS ${freshDatabase} WITH (FORCE)`);
     await admin.end();
+  });
+
+  test('a fresh database gets a partitioned table that takes writes and finds a row by id', async () => {
+    const clock = at('2026-03-10T23:59:00Z');
+    const store = await createPostgresMessageLogStore({
+      databaseUrl: urlFor(freshDatabase),
+      retentionDays: 7,
+      now: () => clock,
+    });
+    const today = entry(clock);
+    await store.record(today);
+    expect((await store.get(today.id))?.id).toBe(today.id);
+    expect((await store.list({ limit: 10 })).map((r) => r.id)).toEqual([today.id]);
+    await store.close?.();
+
+    const sql = postgres(urlFor(freshDatabase), { max: 1 });
+    const kind = await sql<{ relkind: string }[]>`
+      SELECT relkind FROM pg_class WHERE oid = to_regclass('messages_log')
+    `;
+    const indexed = await sql<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM pg_indexes
+       WHERE tablename = 'messages_log_p20260310' AND indexdef LIKE '%(id)%'
+    `;
+    await sql.end();
+    expect(kind[0]?.relkind).toBe('p');
+    expect(indexed[0]?.n).toBe(1);
   });
 
   test('an unpartitioned table becomes the first partition, then ages out as one unit', async () => {

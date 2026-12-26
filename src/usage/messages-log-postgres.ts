@@ -13,6 +13,7 @@ import {
   adoptLegacyTable,
   dropExpiredPartitions,
   ensurePartitions,
+  pgErrorCode,
 } from "./messages-log-partitions.js";
 import { log } from "../lib/logger.js";
 
@@ -139,96 +140,47 @@ export const createPostgresMessageLogStore = async (
   const now = params.now ?? (() => new Date());
   const retentionDays = params.retentionDays ?? 0;
 
-  await sql`
-    CREATE TABLE IF NOT EXISTS messages_log (
-      id UUID NOT NULL,
-      ts TIMESTAMPTZ NOT NULL,
-      user_name TEXT NOT NULL,
-      model TEXT,
-      status SMALLINT NOT NULL,
-      streaming BOOLEAN NOT NULL,
-      duration_ms INTEGER NOT NULL,
-      input_tokens INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-      service_tier TEXT,
-      stop_reason TEXT,
-      client_ip TEXT,
-      user_agent TEXT,
-      -- Nullable since #150: archiving nulls the bodies in place and keeps the
-      -- row as a queryable stub. Writers always populate request_body, so a
-      -- NULL here means exactly one thing — "archived, see archive_key".
-      request_body JSONB,
-      response_body JSONB,
-      preview TEXT NOT NULL DEFAULT '',
-      error_message TEXT,
-      served_by TEXT,
-      bypass_metadata JSONB
-    ) PARTITION BY RANGE (ts)
-  `;
-  // Idempotent ALTERs for older deployments (table predates the column).
-  // IF NOT EXISTS keeps the create path above and the migration path here
-  // converging on the same shape; PG ignores the no-op on fresh tables.
-  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS served_by TEXT`;
-  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS bypass_metadata JSONB`;
-  // Failure-origin classifier (issue #144). NULL on rows written before it.
-  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS source TEXT`;
-  // Cold-storage archival (issue #150). archived_at NULL = bodies still here.
-  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ`;
-  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS archive_key TEXT`;
-  // Existing deployments created request_body as NOT NULL. The archiver's
-  // `SET request_body = NULL` would fail that constraint with 23502 on every
-  // batch — and because the archiver runs unattended, that failure would look
-  // like "archiving mysteriously does nothing" while the table keeps growing.
-  // Idempotent: a no-op once the column is already nullable.
-  await sql`ALTER TABLE messages_log ALTER COLUMN request_body DROP NOT NULL`;
-  if (await adoptLegacyTable(sql, now())) {
-    log.info("[messages-log] attached the unpartitioned table as the first partition");
+  // Order matters: on a deployment that predates #194 the CREATE is a no-op,
+  // the ALTERs bring the unpartitioned table up to date, adoption clones that
+  // shape into the partitioned parent, and only then can the parent's indexes
+  // be created (they attach the adopted partition's existing ones).
+  await ensureSchema(sql);
+  const cutover = await adoptLegacyTable(sql, now());
+  if (cutover) {
+    log.info(
+      `[messages-log] attached the unpartitioned table as the first partition, covering rows before ${cutover.toISOString()}`,
+    );
+    if (cutover.getTime() - now().getTime() > 2 * 24 * 60 * 60 * 1000) {
+      log.warn(
+        "[messages-log] the adopted table holds rows dated in the future, so its partition covers every day until then: " +
+          "no daily partition is created and nothing expires before that date",
+      );
+    }
   }
-  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_id ON messages_log (id)`;
-  // Indexes: ts-desc is the dashboard's default scan; (user, ts) accelerates
-  // per-user views; status-partial gates the "errors only" filter without
-  // bloating the index for the 2xx majority.
-  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_ts ON messages_log (ts DESC)`;
-  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_user_ts ON messages_log (user_name, ts DESC)`;
-  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_status_ts ON messages_log (status, ts DESC) WHERE status >= 400`;
-  // Partial index for the `source` dashboard filter (#144) — mirrors the
-  // status-partial pattern. NULL (legacy rows / the null-store's absence) is
-  // excluded since the filter never queries it. Justified now because #145
-  // will aggregate proxy-vs-upstream counts over this column.
-  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_source_ts ON messages_log (source, ts DESC) WHERE source IS NOT NULL`;
-  // Archiver scan index (#150): the job asks exactly one question — "oldest
-  // rows still holding their bodies". ASC (not DESC like the others) because it
-  // walks from the tail, and partial on `archived_at IS NULL` so the index
-  // shrinks as rows are archived instead of growing with the table forever.
-  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_unarchived_ts ON messages_log (ts) WHERE archived_at IS NULL`;
-
-  // `preview ILIKE '%foo%'` has a leading-wildcard pattern that a plain B-tree
-  // can't help with. pg_trgm + GIN gives us proper sub-string acceleration —
-  // without it the admin search scans the full table once it grows past
-  // toy size. CREATE EXTENSION may require superuser; failure is non-fatal
-  // (search still works, just slower).
-  try {
-    await sql`CREATE EXTENSION IF NOT EXISTS pg_trgm`;
-    await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_preview_trgm ON messages_log USING gin (preview gin_trgm_ops)`;
-  } catch {
-    // No-op: pg_trgm not available or insufficient privileges. ILIKE search
-    // falls back to a seq scan, which is fine until the table grows large.
-  }
-
+  await ensureIndexes(sql);
   const maintain = async (): Promise<void> => {
-    await ensurePartitions(sql, now());
-    for (const name of await dropExpiredPartitions(sql, now(), retentionDays)) {
-      log.info(`[messages-log] dropped expired partition ${name}`);
+    try {
+      await ensurePartitions(sql, now());
+    } finally {
+      for (const name of await dropExpiredPartitions(sql, now(), retentionDays)) {
+        log.info(`[messages-log] dropped expired partition ${name}`);
+      }
     }
   };
-  await maintain();
-  const maintenanceTimer = setInterval(() => {
-    maintain().catch((err: unknown) => {
+  let maintaining = false;
+  const maintainSafely = async (): Promise<void> => {
+    if (maintaining) return;
+    maintaining = true;
+    try {
+      await maintain();
+    } catch (err) {
       log.warn(`[messages-log] partition maintenance failed: ${String(err)}`);
-    });
-  }, MAINTENANCE_INTERVAL_MS);
+    } finally {
+      maintaining = false;
+    }
+  };
+  await maintainSafely();
+  const maintenanceTimer = setInterval(() => void maintainSafely(), MAINTENANCE_INTERVAL_MS);
   maintenanceTimer.unref();
 
   return Object.freeze({
@@ -279,7 +231,7 @@ export const createPostgresMessageLogStore = async (
       try {
         await insert();
       } catch (err) {
-        if ((err as { code?: string }).code !== NO_PARTITION_FOR_ROW) throw err;
+        if (pgErrorCode(err) !== NO_PARTITION_FOR_ROW) throw err;
         await ensurePartitions(sql, entry.ts);
         await insert();
       }
@@ -337,6 +289,87 @@ export const createPostgresMessageLogStore = async (
   });
 };
 
+const ensureSchema = async (sql: postgres.Sql): Promise<void> => {
+  await sql`
+    CREATE TABLE IF NOT EXISTS messages_log (
+      id UUID NOT NULL,
+      ts TIMESTAMPTZ NOT NULL,
+      user_name TEXT NOT NULL,
+      model TEXT,
+      status SMALLINT NOT NULL,
+      streaming BOOLEAN NOT NULL,
+      duration_ms INTEGER NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+      service_tier TEXT,
+      stop_reason TEXT,
+      client_ip TEXT,
+      user_agent TEXT,
+      -- Nullable since #150: archiving nulls the bodies in place and keeps the
+      -- row as a queryable stub. Writers always populate request_body, so a
+      -- NULL here means exactly one thing — "archived, see archive_key".
+      request_body JSONB,
+      response_body JSONB,
+      preview TEXT NOT NULL DEFAULT '',
+      error_message TEXT,
+      served_by TEXT,
+      bypass_metadata JSONB
+    ) PARTITION BY RANGE (ts)
+  `;
+  // Idempotent ALTERs for older deployments (table predates the column).
+  // IF NOT EXISTS keeps the create path above and the migration path here
+  // converging on the same shape; PG ignores the no-op on fresh tables. On the
+  // partitioned parent an ADD COLUMN cascades to every partition.
+  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS served_by TEXT`;
+  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS bypass_metadata JSONB`;
+  // Failure-origin classifier (issue #144). NULL on rows written before it.
+  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS source TEXT`;
+  // Cold-storage archival (issue #150). archived_at NULL = bodies still here.
+  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ`;
+  await sql`ALTER TABLE messages_log ADD COLUMN IF NOT EXISTS archive_key TEXT`;
+  // Existing deployments created request_body as NOT NULL. The archiver's
+  // `SET request_body = NULL` would fail that constraint with 23502 on every
+  // batch — and because the archiver runs unattended, that failure would look
+  // like "archiving mysteriously does nothing" while the table keeps growing.
+  // Idempotent: a no-op once the column is already nullable.
+  await sql`ALTER TABLE messages_log ALTER COLUMN request_body DROP NOT NULL`;
+};
+
+const ensureIndexes = async (sql: postgres.Sql): Promise<void> => {
+  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_id ON messages_log (id)`;
+  // Indexes: ts-desc is the dashboard's default scan; (user, ts) accelerates
+  // per-user views; status-partial gates the "errors only" filter without
+  // bloating the index for the 2xx majority.
+  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_ts ON messages_log (ts DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_user_ts ON messages_log (user_name, ts DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_status_ts ON messages_log (status, ts DESC) WHERE status >= 400`;
+  // Partial index for the `source` dashboard filter (#144) — mirrors the
+  // status-partial pattern. NULL (legacy rows / the null-store's absence) is
+  // excluded since the filter never queries it. Justified now because #145
+  // will aggregate proxy-vs-upstream counts over this column.
+  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_source_ts ON messages_log (source, ts DESC) WHERE source IS NOT NULL`;
+  // Archiver scan index (#150): the job asks exactly one question — "oldest
+  // rows still holding their bodies". ASC (not DESC like the others) because it
+  // walks from the tail, and partial on `archived_at IS NULL` so the index
+  // shrinks as rows are archived instead of growing with the table forever.
+  await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_unarchived_ts ON messages_log (ts) WHERE archived_at IS NULL`;
+
+  // `preview ILIKE '%foo%'` has a leading-wildcard pattern that a plain B-tree
+  // can't help with. pg_trgm + GIN gives us proper sub-string acceleration —
+  // without it the admin search scans the full table once it grows past
+  // toy size. CREATE EXTENSION may require superuser; failure is non-fatal
+  // (search still works, just slower).
+  try {
+    await sql`CREATE EXTENSION IF NOT EXISTS pg_trgm`;
+    await sql`CREATE INDEX IF NOT EXISTS idx_messages_log_preview_trgm ON messages_log USING gin (preview gin_trgm_ops)`;
+  } catch {
+    // No-op: pg_trgm not available or insufficient privileges. ILIKE search
+    // falls back to a seq scan, which is fine until the table grows large.
+  }
+};
+
 /**
  * Postgres side of the cold-storage archiver (#150). Separate factory, separate
  * connection: the archiver runs as its own short-lived process (host cron →
@@ -348,7 +381,7 @@ export const createPostgresMessageLogStore = async (
  * that has already filled its volume once does not need.
  */
 export const createPostgresArchiveSource = async (
-  params: PostgresMessageLogStoreParams,
+  params: Pick<PostgresMessageLogStoreParams, "databaseUrl">,
 ): Promise<ArchiveSource & { close(): Promise<void> }> => {
   const sql = postgres(params.databaseUrl, {
     max: 1,

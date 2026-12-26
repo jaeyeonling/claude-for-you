@@ -71,6 +71,14 @@ const main = async (): Promise<number> => {
     return 1;
   }
 
+  const retentionDays = Number(process.env.MESSAGES_LOG_RETENTION_DAYS);
+  if (retentionDays > 0 && cutoffDays >= retentionDays) {
+    log.warn(
+      `[archive] MESSAGES_LOG_ARCHIVE_AFTER_DAYS=${cutoffDays} is not below MESSAGES_LOG_RETENTION_DAYS=${retentionDays}: ` +
+        'rows are dropped before they are old enough to archive, so this run will find little or nothing',
+    );
+  }
+
   // Credentials are passed EXPLICITLY, never left to Bun's env resolution.
   //
   // Bun reads S3_* first and falls back to AWS_* per-variable. This container

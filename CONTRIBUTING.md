@@ -22,6 +22,9 @@ PRs that drift outside this scope will likely be closed, even if technically exc
 bun install
 bun run typecheck   # tsc --noEmit
 bun test            # bun:test runner — all green
+# The messages_log retention test needs a Postgres it can CREATE DATABASE on;
+# without TEST_DATABASE_URL it is skipped:
+TEST_DATABASE_URL=postgres://claude:devpassword@localhost:5433/claude_for_you bun test
 ```
 
 CI will re-run both. Don't push if either is red locally.

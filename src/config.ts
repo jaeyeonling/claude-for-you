@@ -79,6 +79,12 @@ const nonNegativeNumber = (name: string, raw: string | undefined, fallback: numb
   return value;
 };
 
+const wholeDays = (name: string, raw: string | undefined, fallback: number): number => {
+  const days = nonNegativeNumber(name, raw, fallback);
+  if (!Number.isInteger(days)) throw ConfigError(`${name} must be a whole number of days (got "${raw}")`);
+  return days;
+};
+
 const parseApiKeys = (raw: string | undefined): readonly ApiKeyEntry[] => {
   if (!raw) return [];
   return raw
@@ -150,7 +156,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): AppConfig => {
     accountsPath: env.ACCOUNTS_PATH ?? './data/accounts.json',
     tlsIp: env.TLS_IP && env.TLS_IP.length > 0 ? env.TLS_IP : null,
     messagesLogEnabled: (env.MESSAGES_LOG_ENABLED ?? 'true').toLowerCase() !== 'false',
-    messagesLogRetentionDays: nonNegativeNumber(
+    messagesLogRetentionDays: wholeDays(
       'MESSAGES_LOG_RETENTION_DAYS',
       env.MESSAGES_LOG_RETENTION_DAYS,
       7,

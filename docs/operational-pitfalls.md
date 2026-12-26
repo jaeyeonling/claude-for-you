@@ -528,7 +528,7 @@ aws rds describe-db-instances --db-instance-identifier claude-for-you-db \
 - `src/lib/degrade.ts` → `attempt()`. DB 읽기 실패가 예외가 아니라 **값**이 되어, 죽은 패널만 경고를 띄우고 나머지는 그대로 렌더된다. `/admin`, `/admin/stats`, `/admin/events`(SSE), `/admin/messages`에 적용.
 - `/admin/*`의 unhandled 예외는 JSON이 아니라 **HTML 오류 페이지**를 반환한다 — 브라우저로 보는 화면에 raw JSON을 주면 어느 의존성이 죽었는지 알 수 없다.
 
-**근본 원인은 따로 있다**: `messages_log`가 요청/응답 전문을 저장하는데 보존 정책이 없었다(#13). 10주에 20GB. 스토리지 확장은 시간을 사는 것이고, 해결은 S3 콜드 스토리지 아카이빙(#150, 아래 런북)이다.
+**근본 원인은 따로 있다**: `messages_log`가 요청/응답 전문을 저장하는데 보존 정책이 없었다(#13). 10주에 20GB. 스토리지 확장은 시간을 사는 것이고, 해결은 보존 기간(#194, 아래 절)이다. 본문을 더 오래 보관해야 하면 S3 콜드 스토리지 아카이빙(#150, 아래 런북)을 쓴다.
 
 ---
 
@@ -538,15 +538,19 @@ aws rds describe-db-instances --db-instance-identifier claude-for-you-db \
 
 왜 `DELETE`가 아니라 파티션인가: 본문은 TOAST에 있고, 행을 지우거나 본문을 NULL로 바꾸면 행당 백여 개의 TOAST 조각이 죽는다. 이를 치우는 autovacuum이 232GB 테이블에서 한 번 돌 때마다 `db.t4g.micro`의 `EBSByteBalance%`를 60포인트 넘게 썼고(2026-12-26 실측 67% → 2%), 그렇게 비운 공간도 볼륨으로 돌아오지 않는다. 파티션 `DROP`은 죽은 조각을 만들지 않고 공간을 즉시 돌려준다.
 
-- **기존 배포의 전환**: 파티션이 아닌 `messages_log`를 만나면 부팅 때 `messages_log_legacy`로 이름을 바꿔 첫 파티션(`MINVALUE` ~ 다음 날 00:00 UTC)으로 붙인다. 본문을 복사하거나 읽지 않는다(행 heap 한 번 스캔과 `id` 인덱스 생성뿐). 이 파티션은 전환 7일 뒤에 통째로 지워진다. 그 전에 공간이 급하면 `DROP TABLE messages_log_legacy`를 직접 실행해도 된다(전환 이전 기록이 전부 사라진다).
+- **기존 배포의 전환**: 파티션이 아닌 `messages_log`를 만나면 부팅 때 `messages_log_legacy`로 이름을 바꿔 첫 파티션(`MINVALUE` ~ 다음 날 00:00 UTC)으로 붙인다. 본문을 복사하거나 읽지 않는다(행 heap 한 번 스캔과 `id` 인덱스 생성뿐). 이 파티션은 전환일 + 8일의 00:00 UTC 이후 첫 유지보수 때 통째로 지워진다(전환 이전 기록 전부). 남기려면 **배포 전에** `MESSAGES_LOG_RETENTION_DAYS=0`으로 둔다. 그 전에 공간이 급하면 `DROP TABLE messages_log_legacy`를 직접 실행해도 된다(전환 이전 기록이 전부 사라진다).
 - **`id`는 더 이상 primary key가 아니다**: 파티션 테이블의 unique 인덱스는 파티션 키를 포함해야 한다. `id`는 일반 인덱스로 조회한다.
+- **긴 조회와 파티션 DDL**: 파티션 생성·삭제는 부모 테이블 잠금을 기다리고, 그동안 들어온 INSERT는 그 뒤에 줄을 선다. 그래서 DDL마다 `lock_timeout` 5초를 건다. 어드민의 긴 조회가 테이블을 잡고 있으면 그 회차의 삭제는 `canceling statement due to lock timeout`으로 물러나고 다음 시간에 다시 시도한다(실측: 대기 중 INSERT 지연 최대 약 4.5초). 유지보수 실패는 부팅을 막지 않고 경고 로그만 남긴다.
+- **미래 시각 행이 있는 기존 테이블**: 전환 시 첫 파티션의 상한은 `max(ts)`의 다음 날이다. 시계가 틀렸던 행이 먼 미래에 찍혀 있으면 그날까지 모든 기록이 첫 파티션으로 들어가고 아무것도 만료되지 않는다. 부팅 로그의 `covering rows before …`와 그 뒤의 경고로 확인하고, 배포 전에 `SELECT max(ts) FROM messages_log`를 본다.
 - **파티션이 없는 날짜의 INSERT**: 유지보수가 며칠 밀려 파티션이 없으면 `record()`가 그 날짜의 파티션을 만들고 한 번 재시도한다.
 - **확인**: 앱 로그의 `[messages-log] dropped expired partition …`, `[messages-log] partition maintenance failed: …`. 파티션 목록은 `SELECT inhrelid::regclass FROM pg_inherits WHERE inhparent = 'messages_log'::regclass`.
+- **`MESSAGES_LOG_ENABLED=false`면 전환도 정리도 돌지 않는다**: null store가 쓰이므로 파티션 유지보수가 없다. 기존 테이블은 그 크기 그대로 남는다.
+- **롤백**: 전환은 자동으로 되돌려지지 않는다. 이전 버전 코드는 전환된 테이블에 그대로 쓰지만 파티션을 만들지 않으므로, 미리 만들어 둔 이틀치 파티션이 끝나면 INSERT가 `no partition of relation "messages_log" found for row`로 실패하고 그 실패는 fire-and-forget 경로에서 로그 한 줄로만 남는다. 이틀 안에 roll forward 하거나 `CREATE TABLE messages_log_pYYYYMMDD PARTITION OF messages_log FOR VALUES FROM ('…') TO ('…')`로 파티션을 직접 만든다.
 - **콜드 스토리지와의 관계**: 아카이버(#150)는 14일 지난 행을 대상으로 하므로, 보존 기간이 14일보다 짧으면 옮길 행이 없다. 본문을 더 오래 두려면 `MESSAGES_LOG_RETENTION_DAYS`를 늘리거나 0으로 두고 아래 절차를 쓴다.
 
 ## messages_log 콜드 스토리지 운영 (#150)
 
-본문(`request_body`/`response_body`)만 S3로 옮기고 행은 **stub으로 남긴다**. 목록·검색·집계는 영구히 살아 있고, 상세 화면은 S3에서 본문을 지연 로드한다. 용량은 ~99% 줄어든다.
+본문(`request_body`/`response_body`)만 S3로 옮기고 행은 **stub으로 남긴다**. 목록·검색·집계는 그 행이 속한 파티션이 보존 기간(#194)으로 지워질 때까지 살아 있고(`MESSAGES_LOG_RETENTION_DAYS=0`이면 영구), 상세 화면은 S3에서 본문을 지연 로드한다. 용량은 ~99% 줄어든다.
 
 ```
 scripts/archive-messages-log.sh        (호스트 cron, 매일 04:17)
